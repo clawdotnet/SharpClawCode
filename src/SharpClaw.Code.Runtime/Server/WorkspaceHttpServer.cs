@@ -450,18 +450,26 @@ public sealed class WorkspaceHttpServer(
         await writer.WriteLineAsync().ConfigureAwait(false);
         await writer.FlushAsync(cancellationToken).ConfigureAwait(false);
 
-        await foreach (var envelope in runtimeEventStream.StreamAsync(cancellationToken).ConfigureAwait(false))
+        try
         {
-            if (!ShouldIncludeEnvelope(envelope, workspaceRoot, hostContext))
+            await foreach (var envelope in runtimeEventStream.StreamAsync(cancellationToken).ConfigureAwait(false))
             {
-                continue;
-            }
+                if (!ShouldIncludeEnvelope(envelope, workspaceRoot, hostContext))
+                {
+                    continue;
+                }
 
-            await WriteSseAsync(
-                    writer,
-                    "runtime-envelope",
-                    JsonSerializer.Serialize(envelope, ProtocolJsonContext.Default.RuntimeEventEnvelope))
-                .ConfigureAwait(false);
+                await WriteSseAsync(
+                        writer,
+                        "runtime-envelope",
+                        JsonSerializer.Serialize(envelope, ProtocolJsonContext.Default.RuntimeEventEnvelope))
+                    .ConfigureAwait(false);
+                await writer.FlushAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch (RuntimeEventStreamGapException exception)
+        {
+            await WriteSseAsync(writer, "gap", JsonSerializer.Serialize(new { message = exception.Message }, ServerJsonOptions)).ConfigureAwait(false);
             await writer.FlushAsync(cancellationToken).ConfigureAwait(false);
         }
 

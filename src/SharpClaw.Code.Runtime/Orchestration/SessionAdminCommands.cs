@@ -396,6 +396,9 @@ public sealed class SessionAdminCommands(
         var md = CloneMetadata(parent.Metadata);
         md.Remove(SharpClawWorkflowMetadataKeys.UndoRedoStateJson);
         md.Remove(CheckpointMutationCoordinator.PartialMutationKey);
+        md.Remove(SharpClawWorkflowMetadataKeys.ShareId);
+        md.Remove(SharpClawWorkflowMetadataKeys.ShareUrl);
+        md.Remove(SharpClawWorkflowMetadataKeys.SharedAtUtc);
         md[SharpClawWorkflowMetadataKeys.ParentSessionId] = parent.Id;
         md[SharpClawWorkflowMetadataKeys.ForkedAtUtc] = systemClock.UtcNow.ToString("O", CultureInfo.InvariantCulture);
         md[SharpClawWorkflowMetadataKeys.ForkHistorySummary] = summary;

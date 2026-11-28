@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Microsoft.Data.Sqlite;
 using SharpClaw.Code.Infrastructure.Abstractions;
 using SharpClaw.Code.Protocol.Events;
 using SharpClaw.Code.Protocol.Serialization;
@@ -21,7 +22,14 @@ public sealed class SqliteEventStore(
         await using var connection = await SqliteSessionStoreDatabase
             .OpenConnectionAsync(fileSystem, storagePathResolver, workspacePath, cancellationToken)
             .ConfigureAwait(false);
+        await InsertAsync(connection, null, sessionId, runtimeEvent, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static async Task InsertAsync(SqliteConnection connection, SqliteTransaction? transaction,
+        string sessionId, RuntimeEvent runtimeEvent, CancellationToken cancellationToken)
+    {
         await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
         command.CommandText = """
             INSERT INTO runtime_events(session_id, occurred_at_utc, event_type, payload_json)
             VALUES ($sessionId, $occurredAtUtc, $eventType, $payloadJson);

@@ -215,11 +215,7 @@ public sealed class GlobalCliOptions
         if (!Directory.Exists(resolvedWorkingDirectory))
             throw new DirectoryNotFoundException($"Working directory does not exist: {resolvedWorkingDirectory}");
         var primaryText = parseResult.GetValue(PrimaryModeOption) ?? "build";
-        var hostId = parseResult.GetValue(HostIdOption);
-        var tenantId = parseResult.GetValue(TenantIdOption);
-        var storageRoot = parseResult.GetValue(StorageRootOption);
-        var sessionStoreText = parseResult.GetValue(SessionStoreOption);
-        var hostContext = CreateHostContext(hostId, tenantId, storageRoot, sessionStoreText);
+        var hostContext = ResolveHostContext(parseResult);
         var approvalSettings = ApprovalSettingsText.Parse(autoApproveText, autoApproveBudget);
 
         return new CommandExecutionContext(
@@ -234,6 +230,11 @@ public sealed class GlobalCliOptions
             HostContext: hostContext,
             ApprovalSettings: approvalSettings);
     }
+
+    /// <summary>Reads the storage and tenant boundary for the entire command invocation.</summary>
+    public RuntimeHostContext? ResolveHostContext(ParseResult result)
+        => CreateHostContext(result.GetValue(HostIdOption), result.GetValue(TenantIdOption),
+            result.GetValue(StorageRootOption), result.GetValue(SessionStoreOption));
 
     private static RuntimeHostContext? CreateHostContext(
         string? hostId,

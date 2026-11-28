@@ -10,7 +10,7 @@ namespace SharpClaw.Code.Sessions.Storage;
 public sealed class HostAwareScheduledPromptStore(
     FileScheduledPromptStore fileStore,
     SqliteScheduledPromptStore sqliteStore,
-    IRuntimeHostContextAccessor hostContextAccessor) : IScheduledPromptStore
+    IRuntimeHostContextAccessor hostContextAccessor) : IAtomicScheduledPromptStore
 {
     /// <inheritdoc />
     public Task<IReadOnlyList<ScheduledPromptDefinition>> ListAsync(string workspacePath, CancellationToken cancellationToken)
@@ -25,10 +25,15 @@ public sealed class HostAwareScheduledPromptStore(
         => ResolveStore().SaveAsync(workspacePath, definition, cancellationToken);
 
     /// <inheritdoc />
+    public Task<ScheduledPromptDefinition?> UpdateAsync(string workspacePath, string scheduleId,
+        Func<ScheduledPromptDefinition?, ScheduledPromptDefinition?> update, CancellationToken cancellationToken)
+        => ResolveStore().UpdateAsync(workspacePath, scheduleId, update, cancellationToken);
+
+    /// <inheritdoc />
     public Task<bool> DeleteAsync(string workspacePath, string scheduleId, CancellationToken cancellationToken)
         => ResolveStore().DeleteAsync(workspacePath, scheduleId, cancellationToken);
 
-    private IScheduledPromptStore ResolveStore()
+    private IAtomicScheduledPromptStore ResolveStore()
         => hostContextAccessor.Current?.SessionStoreKind == SessionStoreKind.Sqlite
             ? sqliteStore
             : fileStore;

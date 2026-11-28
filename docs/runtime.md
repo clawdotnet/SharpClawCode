@@ -155,6 +155,10 @@ The embedded server also exposes a tenant-aware admin/control surface under `/v1
 - `GET /v1/admin/usage/summary`
 - `GET /v1/admin/usage/detail`
 
+The admin event stream replays retained events in order, then follows live publications. A subscriber that falls behind the shared ring receives an SSE `gap` event before the connection closes. Reload the affected session from durable storage, then reconnect. The ring size is configured by `RuntimeEventRingBufferCapacity`.
+
+Scheduled hosts sharing a storage root claim each due occurrence before executing the prompt. A host exit after the claim can leave that occurrence unfinished. The next occurrence remains scheduled, and an operator can request a manual run. Pausing, editing, deleting, or recreating a schedule during execution preserves the operator's changes. A failed verification is recorded as a failed schedule run. Custom stores can implement `IAtomicScheduledPromptStore` for native transactions. The scheduler coordinates other stores with a short file lock in the shared storage root.
+
 Admin requests reuse the normalized `RuntimeCommandContext.HostContext`, so tenant id, host id, storage root, and selected session store backend remain consistent between CLI, SDK, and HTTP-hosted invocations.
 
 Usage metering is persisted in a dedicated tenant-aware SQLite store under the resolved storage root. Workspace-local `usage`, `cost`, and `stats` continue to read the existing workspace insights model, while the admin and enterprise CLI surfaces query the normalized metering store for tenant/host reporting.

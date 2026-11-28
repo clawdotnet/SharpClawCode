@@ -8,10 +8,11 @@ namespace SharpClaw.Code.Sessions.Storage;
 /// <summary>
 /// Applies versioned compatibility migrations to durable session snapshots.
 /// </summary>
-internal static class SessionSnapshotSerializer
+public static class SessionSnapshotSerializer
 {
     internal const int CurrentSchemaVersion = 1;
 
+    /// <summary>Writes a snapshot with its storage schema version.</summary>
     public static string Serialize(ConversationSession session)
     {
         var node = JsonSerializer.SerializeToNode(session, ProtocolJsonContext.Default.ConversationSession)
@@ -20,6 +21,7 @@ internal static class SessionSnapshotSerializer
         return node.ToJsonString(ProtocolJsonContext.Default.Options);
     }
 
+    /// <summary>Reads a supported snapshot and migrates older forms.</summary>
     public static ConversationSession? Deserialize(string? payload)
     {
         if (string.IsNullOrWhiteSpace(payload))

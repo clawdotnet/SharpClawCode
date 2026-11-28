@@ -37,6 +37,23 @@ public sealed class ConversationHistoryCacheTests
         keys.Should().NotContain("workspace-1\0session-1");
     }
 
+    /// <summary>Equivalent session IDs in different storage partitions have distinct history.</summary>
+    [Fact]
+    public void Same_session_id_is_partitioned_by_tenant_storage_backend_and_import_generation()
+    {
+        var workspace = Path.GetTempPath();
+        var tenant = new RuntimeHostContext("host", "team+a", workspace);
+        var partition = CacheType.GetMethod("Partition", BindingFlags.Static | BindingFlags.NonPublic)!;
+        string Key(RuntimeHostContext context, Dictionary<string, string>? metadata = null)
+            => (string)partition.Invoke(null, [workspace, context, metadata])!;
+        Store(Key(tenant), "same-id", 1, CreateHistory("first"));
+        TryGet(Key(tenant with { HostId = "other host" }), "same-id", 1).Should().BeTrue();
+        TryGet(Key(tenant with { TenantId = "team-a" }), "same-id", 1).Should().BeFalse();
+        TryGet(Key(tenant with { StorageRoot = Path.Combine(workspace, "another-root") }), "same-id", 1).Should().BeFalse();
+        TryGet(Key(tenant with { SessionStoreKind = SessionStoreKind.Sqlite }), "same-id", 1).Should().BeFalse();
+        TryGet(Key(tenant, new() { ["sharpclaw.bundleImportId"] = "restored" }), "same-id", 1).Should().BeFalse();
+    }
+
     private static void Store(string workspaceRoot, string sessionId, int completedTurnSequence, IReadOnlyList<ChatMessage> history)
         => CacheType.GetMethod("Store", BindingFlags.Public | BindingFlags.Static)!
             .Invoke(null, [workspaceRoot, sessionId, completedTurnSequence, history]);

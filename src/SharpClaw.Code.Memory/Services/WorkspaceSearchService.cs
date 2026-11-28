@@ -25,7 +25,7 @@ public sealed class WorkspaceSearchService(IWorkspaceKnowledgeStore knowledgeSto
             ? await knowledgeStore.SearchSymbolsAsync(workspaceRoot, request.Query, limit * 2, cancellationToken).ConfigureAwait(false)
             : [];
         var semantic = request.IncludeSemantic
-            ? await ComputeSemanticHitsAsync(workspaceRoot, request.Query, limit * 2, cancellationToken).ConfigureAwait(false)
+            ? await knowledgeStore.SearchChunksSemanticAsync(workspaceRoot, request.Query, limit * 2, cancellationToken).ConfigureAwait(false)
             : [];
         var status = await knowledgeStore.GetWorkspaceIndexStatusAsync(workspaceRoot, cancellationToken).ConfigureAwait(false);
 
@@ -43,34 +43,5 @@ public sealed class WorkspaceSearchService(IWorkspaceKnowledgeStore knowledgeSto
             GeneratedAtUtc: DateTimeOffset.UtcNow,
             IndexRefreshedAtUtc: status.RefreshedAtUtc,
             Hits: merged);
-    }
-
-    private async Task<IReadOnlyList<WorkspaceSearchHit>> ComputeSemanticHitsAsync(
-        string workspaceRoot,
-        string query,
-        int limit,
-        CancellationToken cancellationToken)
-    {
-        var chunks = await knowledgeStore.ListChunksAsync(workspaceRoot, cancellationToken).ConfigureAwait(false);
-        if (chunks.Count == 0)
-        {
-            return [];
-        }
-
-        var queryVector = HashTextEmbeddingService.Embed(query);
-        return chunks
-            .Select(chunk => new WorkspaceSearchHit(
-                Path: chunk.Path,
-                Kind: WorkspaceSearchHitKind.Semantic,
-                Score: HashTextEmbeddingService.Cosine(queryVector, chunk.Embedding),
-                Excerpt: chunk.Excerpt,
-                SymbolName: null,
-                SymbolKind: null,
-                StartLine: chunk.StartLine,
-                EndLine: chunk.EndLine))
-            .Where(static hit => hit.Score > 0)
-            .OrderByDescending(static hit => hit.Score)
-            .Take(limit)
-            .ToArray();
     }
 }

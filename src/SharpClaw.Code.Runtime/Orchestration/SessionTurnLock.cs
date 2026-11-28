@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using SharpClaw.Code.Runtime.Export;
 using SharpClaw.Code.Infrastructure.Abstractions;
 
 namespace SharpClaw.Code.Runtime.Orchestration;
@@ -7,7 +8,8 @@ namespace SharpClaw.Code.Runtime.Orchestration;
 /// Serializes work on one session: an in-process mutex per workspace/session pair, then the session's cross-process turn lock file.
 /// Prompt turns, undo/redo, share/unshare, and compaction all hold this lock so they never interleave.
 /// </summary>
-public sealed class SessionTurnLock(IFileSystem fileSystem, IRuntimeStoragePathResolver storagePathResolver)
+public sealed class SessionTurnLock(IFileSystem fileSystem, IRuntimeStoragePathResolver storagePathResolver,
+    SessionBundleInstaller? bundleInstaller = null)
 {
     // Process-wide so separate runtime instances in one process still exclude each other.
     private static readonly ConcurrentDictionary<string, SemaphoreSlim> SessionMutexes = new(StringComparer.Ordinal);
@@ -22,20 +24,38 @@ public sealed class SessionTurnLock(IFileSystem fileSystem, IRuntimeStoragePathR
     /// <returns>A handle that releases both locks when disposed.</returns>
     public async Task<IAsyncDisposable> AcquireAsync(string workspacePath, string sessionId, CancellationToken cancellationToken)
     {
-        var sessionMutex = SessionMutexes.GetOrAdd($"{workspacePath}\u0000{sessionId}", static _ => new SemaphoreSlim(1, 1));
+        var turnLockPath = storagePathResolver.GetSessionTurnLockPath(workspacePath, sessionId);
+        var sessionMutex = SessionMutexes.GetOrAdd(turnLockPath, static _ => new SemaphoreSlim(1, 1));
         await sessionMutex.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            var turnLockPath = storagePathResolver.GetSessionTurnLockPath(workspacePath, sessionId);
             var crossProcessTurnLock = await fileSystem
                 .AcquireExclusiveFileLockAsync(turnLockPath, cancellationToken)
                 .ConfigureAwait(false);
-            return new Handle(crossProcessTurnLock, sessionMutex);
+            try
+            {
+                if (bundleInstaller is not null)
+                    await bundleInstaller.RecoverAsync(workspacePath, sessionId).ConfigureAwait(false);
+                return new Handle(crossProcessTurnLock, sessionMutex);
+            }
+            catch
+            {
+                await crossProcessTurnLock.DisposeAsync().ConfigureAwait(false);
+                throw;
+            }
         }
         catch
         {
             sessionMutex.Release();
             throw;
+        }
+    }
+
+    internal async Task RecoverIfPendingAsync(string workspace, string id, CancellationToken token)
+    {
+        if (bundleInstaller?.HasPendingInstall(workspace, id) == true)
+        {
+            await using var sessionLock = await AcquireAsync(workspace, id, token).ConfigureAwait(false);
         }
     }
 
