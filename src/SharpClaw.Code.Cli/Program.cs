@@ -1,9 +1,9 @@
 using Microsoft.Extensions.DependencyInjection;
 using SharpClaw.Code.Cli;
 using SharpClaw.Code.Commands;
+using SharpClaw.Code.Protocol.Abstractions;
 using SharpClaw.Code.Protocol.Commands;
 using SharpClaw.Code.Protocol.Enums;
-using System.CommandLine;
 
 using var host = CliHostBuilder.BuildHost(args);
 var renderer = host.Services.GetRequiredService<OutputRendererDispatcher>();
@@ -11,12 +11,9 @@ var format = args.Where((value, index) => index > 0 && args[index - 1] == "--out
     || args.Contains("--output-format=json") ? OutputFormat.Json : OutputFormat.Text;
 try
 {
-    var rootCommand = await host.Services.GetRequiredService<CliCommandFactory>().CreateRootCommandAsync();
-    var parsed = rootCommand.Parse(args);
-    if (parsed.Errors.Count > 0)
-        throw new ArgumentException(string.Join(Environment.NewLine, parsed.Errors.Select(error => error.Message)));
     // Commands own their runtime lifetime. ConsoleLifetime would cancel the REPL itself on Ctrl+C.
-    return await parsed.InvokeAsync(new InvocationConfiguration { EnableDefaultExceptionHandler = false });
+    return await host.Services.GetRequiredService<CliCommandFactory>()
+        .InvokeAsync(args, host.Services.GetRequiredService<IRuntimeHostContextAccessor>());
 }
 catch (OperationCanceledException)
 {

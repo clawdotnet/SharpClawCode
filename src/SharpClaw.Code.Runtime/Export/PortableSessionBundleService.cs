@@ -1,9 +1,13 @@
 using System.IO.Compression;
 using System.Text.Json;
 using SharpClaw.Code.Infrastructure.Abstractions;
+using SharpClaw.Code.Protocol.Abstractions;
+using SharpClaw.Code.Protocol.Events;
 using SharpClaw.Code.Protocol.Models;
 using SharpClaw.Code.Protocol.Serialization;
 using SharpClaw.Code.Runtime.Abstractions;
+using SharpClaw.Code.Runtime.Mutations;
+using SharpClaw.Code.Runtime.Orchestration;
 using SharpClaw.Code.Sessions.Abstractions;
 using SharpClaw.Code.Sessions.Storage;
 
@@ -11,189 +15,208 @@ namespace SharpClaw.Code.Runtime.Export;
 
 /// <inheritdoc />
 public sealed class PortableSessionBundleService(
-    ISessionStore sessionStore,
-    IFileSystem fileSystem,
-    IPathService pathService,
-    IRuntimeStoragePathResolver storagePathResolver) : IPortableSessionBundleService
+    ISessionStore sessionStore, IFileSystem fileSystem, IPathService pathService, IRuntimeStoragePathResolver storagePathResolver,
+    IEventStore? eventStore = null, IRuntimeHostContextAccessor? host = null, SessionTurnLock? turnLock = null,
+    SessionBundleInstaller? bundleInstaller = null) : IPortableSessionBundleService
 {
+    private readonly SessionBundleInstaller installer = bundleInstaller ?? new(fileSystem, storagePathResolver,
+        new(fileSystem, storagePathResolver), new(fileSystem, storagePathResolver));
+
+    private bool UsesSqlite => host?.Current?.SessionStoreKind == SessionStoreKind.Sqlite || sessionStore is SqliteSessionStore;
+
     /// <inheritdoc />
-    public async Task<string> CreateBundleZipAsync(
-        string workspacePath,
-        string? sessionId,
-        string? outputZipPath,
-        CancellationToken cancellationToken)
+    public async Task<string> CreateBundleZipAsync(string workspacePath, string? sessionId, string? outputZipPath, CancellationToken cancellationToken)
     {
         var workspace = pathService.GetFullPath(workspacePath);
-        var session = string.IsNullOrWhiteSpace(sessionId)
-            ? await sessionStore.GetLatestAsync(workspace, cancellationToken).ConfigureAwait(false)
-            : await sessionStore.GetByIdAsync(workspace, sessionId, cancellationToken).ConfigureAwait(false);
-        if (session is null)
-        {
-            throw new InvalidOperationException("No session found to bundle.");
-        }
+        if (string.IsNullOrWhiteSpace(sessionId))
+            sessionId = (await sessionStore.GetLatestAsync(workspace, cancellationToken).ConfigureAwait(false))?.Id
+                ?? throw new InvalidOperationException("No session found to bundle.");
 
-        var sessionRoot = storagePathResolver.GetSessionRoot(workspace, session.Id);
-        if (!fileSystem.DirectoryExists(sessionRoot))
-        {
-            throw new InvalidOperationException($"Session directory for '{session.Id}' was not found.");
-        }
-
-        var staging = pathService.Combine(pathService.GetTempPath(), $"sharpclaw-bundle-{session.Id}-{Guid.NewGuid():N}");
+        var staging = Directory.CreateTempSubdirectory("sharpclaw-bundle-").FullName;
         try
         {
-            fileSystem.CreateDirectory(staging);
-            var payload = pathService.Combine(staging, "payload");
-            await CopyTreeAsync(sessionRoot, payload, cancellationToken).ConfigureAwait(false);
-
-            var manifest = new SessionBundleManifest(
-                SchemaVersion: "1.0",
-                CreatedAtUtc: DateTimeOffset.UtcNow,
-                WorkspaceHint: workspace,
-                SessionId: session.Id,
-                SessionSnapshotRelativePath: "payload/session.json",
-                EventsRelativePath: "payload/events.ndjson",
-                CheckpointsDirectoryRelativePath: "payload/checkpoints",
-                MutationsDirectoryRelativePath: "payload/mutations",
-                ExtraNotes: "Portable SharpClaw session bundle (offline). Redaction is left to callers.");
-
-            var manifestPath = pathService.Combine(staging, "bundle-manifest.json");
-            await fileSystem.WriteAllTextAsync(
-                    manifestPath,
-                    JsonSerializer.Serialize(manifest, ProtocolJsonContext.Default.SessionBundleManifest),
-                    cancellationToken)
-                .ConfigureAwait(false);
-
-            var bundleDir = storagePathResolver.GetExportsRoot(workspace);
-            fileSystem.CreateDirectory(bundleDir);
-            var zipPath = string.IsNullOrWhiteSpace(outputZipPath)
-                ? pathService.Combine(bundleDir, $"{session.Id}-{DateTimeOffset.UtcNow:yyyyMMddTHHmmss}.sharpclaw-bundle.zip")
-                : pathService.GetFullPath(outputZipPath);
-
-            fileSystem.TryDeleteFile(zipPath);
-            ZipFile.CreateFromDirectory(staging, zipPath, CompressionLevel.Optimal, includeBaseDirectory: false);
-
-            return zipPath;
-        }
-        finally
-        {
-            if (fileSystem.DirectoryExists(staging))
+            var payload = Directory.CreateDirectory(Path.Combine(staging, "payload")).FullName;
+            ConversationSession session;
+            await using (await AcquireLockAsync(workspace, sessionId, cancellationToken).ConfigureAwait(false))
             {
-                fileSystem.DeleteDirectoryRecursive(staging);
+                session = await sessionStore.GetByIdAsync(workspace, sessionId, cancellationToken).ConfigureAwait(false)
+                    ?? throw new InvalidOperationException($"Session '{sessionId}' was not found.");
+                await CopyArtifactsAsync(storagePathResolver.GetSessionRoot(workspace, sessionId), payload, cancellationToken, isRoot: true).ConfigureAwait(false);
+                await fileSystem.WriteAllTextAsync(Path.Combine(payload, "session.json"),
+                    SessionSnapshotSerializer.Serialize(session), cancellationToken).ConfigureAwait(false);
+                var sourceLog = storagePathResolver.GetEventsPath(workspace, sessionId);
+                var portableLog = Path.Combine(payload, "events.ndjson");
+                if (!UsesSqlite && File.Exists(sourceLog))
+                {
+                    // Keep even version-specific event fields intact. Reject incomplete logs before publishing the zip.
+                    if ((File.GetAttributes(sourceLog) & FileAttributes.ReparsePoint) != 0)
+                        throw new InvalidDataException("Session bundles cannot include linked event logs.");
+                    await fileSystem.CopyFileAsync(sourceLog, portableLog, cancellationToken).ConfigureAwait(false);
+                    await ReadEventsAsync(payload, session, null, cancellationToken).ConfigureAwait(false);
+                }
+                else
+                {
+                    IEventStore store = eventStore ?? (UsesSqlite ? new SqliteEventStore(fileSystem, storagePathResolver)
+                        : new NdjsonEventStore(fileSystem, storagePathResolver));
+                    var events = await store.ReadAllAsync(workspace, sessionId, cancellationToken).ConfigureAwait(false);
+                    EnsureHistoryPresent(session, events.Count);
+                    await File.WriteAllLinesAsync(portableLog,
+                        events.Select(e => JsonSerializer.Serialize(e, ProtocolJsonContext.Default.RuntimeEvent)), cancellationToken).ConfigureAwait(false);
+                }
             }
+
+            await ValidateArtifactsAsync(payload, session, cancellationToken).ConfigureAwait(false);
+            var manifest = new SessionBundleManifest("1.0", DateTimeOffset.UtcNow, workspace, sessionId,
+                "payload/session.json", "payload/events.ndjson", "payload/checkpoints", "payload/mutations", null);
+            await fileSystem.WriteAllTextAsync(Path.Combine(staging, "bundle-manifest.json"),
+                JsonSerializer.Serialize(manifest, ProtocolJsonContext.Default.SessionBundleManifest), cancellationToken).ConfigureAwait(false);
+            var zip = string.IsNullOrWhiteSpace(outputZipPath)
+                ? Path.Combine(storagePathResolver.GetExportsRoot(workspace), $"{sessionId}-{DateTimeOffset.UtcNow:yyyyMMddTHHmmss}.sharpclaw-bundle.zip")
+                : pathService.GetFullPath(outputZipPath);
+            Directory.CreateDirectory(Path.GetDirectoryName(zip)!);
+            var temporaryZip = zip + $".{Guid.NewGuid():N}.tmp";
+            try
+            {
+                await ZipFile.CreateFromDirectoryAsync(staging, temporaryZip, CompressionLevel.Optimal, false, cancellationToken).ConfigureAwait(false);
+                File.Move(temporaryZip, zip, overwrite: true);
+                return zip;
+            }
+            finally { fileSystem.TryDeleteFile(temporaryZip); }
         }
+        finally { fileSystem.DeleteDirectoryRecursive(staging); }
     }
 
     /// <inheritdoc />
-    public async Task<PortableBundleImportResult> ImportBundleZipAsync(
-        string workspacePath,
-        string bundleZipPath,
-        bool replaceExisting,
-        CancellationToken cancellationToken)
+    public async Task<PortableBundleImportResult> ImportBundleZipAsync(string workspacePath, string bundleZipPath,
+        bool replaceExisting, CancellationToken cancellationToken)
     {
         var workspace = pathService.GetFullPath(workspacePath);
         var zip = pathService.GetFullPath(bundleZipPath);
-        if (!fileSystem.FileExists(zip))
-        {
-            throw new FileNotFoundException("Bundle zip was not found.", zip);
-        }
+        if (!File.Exists(zip)) throw new FileNotFoundException("Bundle zip was not found.", zip);
 
-        var extractRoot = pathService.Combine(pathService.GetTempPath(), $"sharpclaw-import-{Guid.NewGuid():N}");
-        fileSystem.CreateDirectory(extractRoot);
+        var staging = Path.Combine(storagePathResolver.GetSharpClawRoot(workspace), "bundle-staging", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(staging);
         try
         {
-            ZipFile.ExtractToDirectory(zip, extractRoot);
+            await ZipFile.ExtractToDirectoryAsync(zip, staging, cancellationToken).ConfigureAwait(false);
+            var json = await fileSystem.ReadAllTextIfExistsAsync(Path.Combine(staging, "bundle-manifest.json"), cancellationToken).ConfigureAwait(false)
+                ?? throw new InvalidDataException("Bundle is missing bundle-manifest.json.");
+            var manifest = JsonSerializer.Deserialize(json, ProtocolJsonContext.Default.SessionBundleManifest);
+            if (manifest?.SchemaVersion != "1.0") throw new InvalidDataException("Unsupported bundle manifest version.");
+            ValidateLayout(manifest);
+            // The manifest supplies identifiers, never a filesystem source path.
+            var payload = Path.Combine(staging, "payload");
+            var snapshot = Path.Combine(payload, "session.json");
+            var session = SessionSnapshotSerializer.Deserialize(await fileSystem.ReadAllTextIfExistsAsync(snapshot, cancellationToken).ConfigureAwait(false))
+                ?? throw new InvalidDataException("Bundle is missing its session snapshot.");
+            if (session.Id != manifest.SessionId) throw new InvalidDataException("Bundle and snapshot session IDs differ.");
+            _ = storagePathResolver.GetSessionRoot(workspace, session.Id);
+            var events = new List<RuntimeEvent>();
+            await ReadEventsAsync(payload, session, events, cancellationToken).ConfigureAwait(false);
+            await ValidateArtifactsAsync(payload, session, cancellationToken).ConfigureAwait(false);
 
-            var manifestPath = pathService.Combine(extractRoot, "bundle-manifest.json");
-            var manifestJson = await fileSystem.ReadAllTextIfExistsAsync(manifestPath, cancellationToken).ConfigureAwait(false);
-            if (string.IsNullOrWhiteSpace(manifestJson))
+            // Scope warm history caches to this generation, even in another long-running host.
+            var metadata = new Dictionary<string, string>(session.Metadata ?? [], StringComparer.Ordinal)
             {
-                throw new InvalidOperationException("Bundle is missing bundle-manifest.json.");
-            }
+                [SessionBundleInstaller.GenerationKey] = Guid.NewGuid().ToString("N")
+            };
+            session = session with { WorkingDirectory = workspace, RepositoryRoot = workspace, Metadata = metadata };
+            await fileSystem.WriteAllTextAsync(snapshot, SessionSnapshotSerializer.Serialize(session), cancellationToken).ConfigureAwait(false);
 
-            var manifest = JsonSerializer.Deserialize(manifestJson, ProtocolJsonContext.Default.SessionBundleManifest)
-                ?? throw new InvalidOperationException("Bundle manifest could not be read.");
-            if (!string.Equals(manifest.SchemaVersion, "1.0", StringComparison.Ordinal))
-            {
-                throw new InvalidOperationException(
-                    $"Unsupported bundle schema '{manifest.SchemaVersion}'. Expected '1.0'.");
-            }
-
-            var snapshotRelative = NormalizeRelativePath(manifest.SessionSnapshotRelativePath);
-            var snapshotFull = pathService.Combine(extractRoot, snapshotRelative);
-            if (!fileSystem.FileExists(snapshotFull))
-            {
-                throw new InvalidOperationException(
-                    $"Bundle is missing session snapshot at '{manifest.SessionSnapshotRelativePath}'.");
-            }
-
-            var snapshotText = await fileSystem.ReadAllTextIfExistsAsync(snapshotFull, cancellationToken).ConfigureAwait(false)
-                ?? throw new InvalidOperationException("Session snapshot file was empty.");
-            var session = JsonSerializer.Deserialize(snapshotText, ProtocolJsonContext.Default.ConversationSession)
-                ?? throw new InvalidOperationException("Session snapshot could not be deserialized.");
-            if (string.IsNullOrWhiteSpace(session.Id)
-                || !string.Equals(session.Id, manifest.SessionId, StringComparison.Ordinal))
-            {
-                throw new InvalidOperationException("Session snapshot id does not match bundle manifest.");
-            }
-
-            var payloadDir = pathService.GetFullPath(
-                Path.GetDirectoryName(snapshotFull)
-                ?? throw new InvalidOperationException("Could not resolve payload directory from manifest paths."));
-
-            var targetRoot = storagePathResolver.GetSessionRoot(workspace, manifest.SessionId);
-            if (fileSystem.DirectoryExists(targetRoot))
-            {
-                if (!replaceExisting)
-                {
-                    throw new InvalidOperationException(
-                        $"Session '{manifest.SessionId}' already exists in this workspace. Re-run with replace enabled to overwrite.");
-                }
-
-                fileSystem.DeleteDirectoryRecursive(targetRoot);
-            }
-
-            var sessionsRoot = storagePathResolver.GetSessionsRoot(workspace);
-            fileSystem.CreateDirectory(sessionsRoot);
-
-            await CopyTreeAsync(payloadDir, targetRoot, cancellationToken).ConfigureAwait(false);
-
-            return new PortableBundleImportResult(
-                manifest.SessionId,
-                manifest.SchemaVersion,
-                manifest.WorkspaceHint);
+            await using var gate = await AcquireLockAsync(workspace, session.Id, cancellationToken).ConfigureAwait(false);
+            await installer.InstallAsync(workspace, payload, session, events,
+                UsesSqlite, replaceExisting, cancellationToken).ConfigureAwait(false);
+            return new(session.Id, manifest.SchemaVersion, manifest.WorkspaceHint);
         }
-        finally
+        finally { fileSystem.DeleteDirectoryRecursive(staging); }
+    }
+
+    private Task<IAsyncDisposable> AcquireLockAsync(string workspace, string id, CancellationToken token)
+        => (turnLock ?? new SessionTurnLock(fileSystem, storagePathResolver, installer)).AcquireAsync(workspace, id, token);
+
+    private static void ValidateLayout(SessionBundleManifest manifest)
+    {
+        static bool Matches(string? value, string expected) => value?.Replace('\\', '/') == "payload/" + expected;
+        if (!Matches(manifest.SessionSnapshotRelativePath, "session.json") || !Matches(manifest.EventsRelativePath, "events.ndjson") ||
+            !Matches(manifest.CheckpointsDirectoryRelativePath, "checkpoints") || !Matches(manifest.MutationsDirectoryRelativePath, "mutations"))
+            throw new InvalidDataException("Bundle paths must match the version 1 payload layout.");
+    }
+
+    private static async Task ReadEventsAsync(string payload, ConversationSession session, List<RuntimeEvent>? events, CancellationToken token)
+    {
+        var count = 0;
+        var path = Path.Combine(payload, "events.ndjson");
+        // Older bundles for newly created sessions can have no event file.
+        if (!File.Exists(path))
         {
-            fileSystem.DeleteDirectoryRecursive(extractRoot);
+            EnsureHistoryPresent(session, count);
+            return;
+        }
+        await foreach (var line in File.ReadLinesAsync(path, token).ConfigureAwait(false))
+        {
+            if (string.IsNullOrWhiteSpace(line)) continue;
+            var item = JsonSerializer.Deserialize(line, ProtocolJsonContext.Default.RuntimeEvent);
+            if (item is null || item.SessionId != session.Id) throw new InvalidDataException("Invalid event in session bundle.");
+            count++;
+            events?.Add(item);
+        }
+        EnsureHistoryPresent(session, count);
+    }
+
+    private static void EnsureHistoryPresent(ConversationSession session, int count)
+    {
+        if (count == 0 && (session.LastCheckpointId is not null || session.ActiveTurnId is not null))
+            throw new InvalidDataException("The session snapshot references a turn but its event log is empty.");
+    }
+
+    private static async Task ValidateArtifactsAsync(string payload, ConversationSession session, CancellationToken token)
+    {
+        var checkpoints = await ValidateDirectoryAsync("checkpoints", ProtocolJsonContext.Default.RuntimeCheckpoint,
+            (RuntimeCheckpoint item) => (item.Id, item.SessionId)).ConfigureAwait(false);
+        if (session.LastCheckpointId is { } last && !checkpoints.Contains(last))
+            throw new InvalidDataException("The snapshot's last checkpoint is missing.");
+        var mutations = await ValidateDirectoryAsync("mutations", ProtocolJsonContext.Default.MutationSetDocument,
+            (MutationSetDocument item) => (item.Id, item.SessionId)).ConfigureAwait(false);
+        var undo = UndoRedoStateHelper.Parse(session.Metadata);
+        if (undo.IsCorrupt || undo.State.MutationHistory.Concat(undo.State.RedoStack).Any(id => !mutations.Contains(id)))
+            throw new InvalidDataException("The bundle's undo history is incomplete.");
+        await ValidateDirectoryAsync("artifacts", ProtocolJsonContext.Default.ToolOutputArtifact,
+            (ToolOutputArtifact item) => (item.Id, item.SessionId)).ConfigureAwait(false);
+
+        async Task<HashSet<string>> ValidateDirectoryAsync<T>(string name, System.Text.Json.Serialization.Metadata.JsonTypeInfo<T> type,
+            Func<T, (string Id, string SessionId)> identity)
+        {
+            var ids = new HashSet<string>(StringComparer.Ordinal);
+            var directory = Path.Combine(payload, name);
+            if (!Directory.Exists(directory)) return ids;
+            foreach (var file in Directory.EnumerateFiles(directory, "*.json"))
+            {
+                await using var stream = File.OpenRead(file);
+                var item = await JsonSerializer.DeserializeAsync(stream, type, token).ConfigureAwait(false);
+                if (item is null || identity(item) != (Path.GetFileNameWithoutExtension(file), session.Id))
+                    throw new InvalidDataException($"Invalid session artifact in {name}.");
+                ids.Add(identity(item).Id);
+            }
+            return ids;
         }
     }
 
-    private static string NormalizeRelativePath(string relativePath)
+    private async Task CopyArtifactsAsync(string source, string destination, CancellationToken token, bool isRoot = false)
     {
-        var trimmed = relativePath.Trim();
-        return trimmed.Replace('/', Path.DirectorySeparatorChar).Replace('\\', Path.DirectorySeparatorChar);
-    }
-
-    private async Task CopyTreeAsync(string sourceDir, string destDir, CancellationToken cancellationToken)
-    {
-        fileSystem.CreateDirectory(destDir);
-
-        foreach (var file in fileSystem.EnumerateFiles(sourceDir, "*"))
+        if (!Directory.Exists(source)) return;
+        if ((File.GetAttributes(source) & FileAttributes.ReparsePoint) != 0)
+            throw new InvalidDataException("Session bundles cannot include linked directories.");
+        Directory.CreateDirectory(destination);
+        foreach (var file in fileSystem.EnumerateFiles(source, "*"))
         {
-            var fileName = Path.GetFileName(file);
-            var targetFile = pathService.Combine(destDir, fileName);
-            await fileSystem.CopyFileAsync(file, targetFile, cancellationToken).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+            var name = Path.GetFileName(file);
+            if ((isRoot && name is ("session.json" or "events.ndjson")) || name.EndsWith(".lock", StringComparison.Ordinal)) continue;
+            if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0)
+                throw new InvalidDataException("Session bundles cannot include linked files.");
+            await fileSystem.CopyFileAsync(file, Path.Combine(destination, name), token).ConfigureAwait(false);
         }
-
-        foreach (var directory in fileSystem.EnumerateDirectories(sourceDir))
-        {
-            var dirName = Path.GetFileName(directory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
-            if (string.IsNullOrWhiteSpace(dirName))
-            {
-                continue;
-            }
-
-            await CopyTreeAsync(directory, pathService.Combine(destDir, dirName), cancellationToken).ConfigureAwait(false);
-        }
+        foreach (var directory in fileSystem.EnumerateDirectories(source))
+            await CopyArtifactsAsync(directory, Path.Combine(destination, Path.GetFileName(directory)), token).ConfigureAwait(false);
     }
 }

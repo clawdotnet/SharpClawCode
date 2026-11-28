@@ -1,3 +1,4 @@
+using SharpClaw.Code.Protocol.Abstractions;
 using System.Text.Json;
 using SharpClaw.Code.Git.Abstractions;
 using SharpClaw.Code.Memory.Abstractions;
@@ -27,7 +28,8 @@ public sealed class PromptContextAssembler(
     IWorkspaceDiagnosticsService workspaceDiagnosticsService,
     IWorkspaceIndexService workspaceIndexService,
     ITodoService todoService,
-    IEventStore eventStore) : IPromptContextAssembler
+    IEventStore eventStore,
+    IRuntimeHostContextAccessor? host = null) : IPromptContextAssembler
 {
     /// <inheritdoc />
     public async Task<PromptExecutionContext> AssembleAsync(
@@ -66,6 +68,10 @@ public sealed class PromptContextAssembler(
         var metadata = request.Metadata is null
             ? new Dictionary<string, string>(StringComparer.Ordinal)
             : new Dictionary<string, string>(request.Metadata, StringComparer.Ordinal);
+
+        metadata.Remove(Export.SessionBundleInstaller.GenerationKey);
+        if (session.Metadata?.TryGetValue(Export.SessionBundleInstaller.GenerationKey, out var generation) == true)
+            metadata[Export.SessionBundleInstaller.GenerationKey] = generation;
 
         if (session.Metadata is not null)
         {
@@ -264,7 +270,8 @@ public sealed class PromptContextAssembler(
         if (turn.SequenceNumber > 1)
         {
             var targetSequence = turn.SequenceNumber - 1;
-            if (!ConversationHistoryCache.TryGet(workspaceRoot, session.Id, targetSequence, out conversationHistory))
+            var partition = ConversationHistoryCache.Partition(workspaceRoot, host?.Current, session.Metadata);
+            if (!ConversationHistoryCache.TryGet(partition, session.Id, targetSequence, out conversationHistory))
             {
                 var sessionEvents = await eventStore
                     .ReadAllAsync(workspaceRoot, session.Id, cancellationToken)
@@ -273,7 +280,7 @@ public sealed class PromptContextAssembler(
                 // Context maintenance runs against the resolved provider/model before each request.
                 // Never silently discard old messages before they can be durably summarized.
                 conversationHistory = rawHistory;
-                ConversationHistoryCache.Store(workspaceRoot, session.Id, targetSequence, conversationHistory);
+                ConversationHistoryCache.Store(partition, session.Id, targetSequence, conversationHistory);
             }
         }
 

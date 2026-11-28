@@ -26,7 +26,7 @@ public sealed class RuntimeStoragePathResolver(
         var sharpClawRoot = pathService.Combine(baseRoot, ".sharpclaw");
         return string.IsNullOrWhiteSpace(hostContext?.TenantId)
             ? sharpClawRoot
-            : pathService.Combine(sharpClawRoot, "tenants", SanitizeSegment(hostContext!.TenantId!));
+            : GetTenantRoot(sharpClawRoot, hostContext!.TenantId!);
     }
 
     /// <inheritdoc />
@@ -43,7 +43,7 @@ public sealed class RuntimeStoragePathResolver(
 
     /// <inheritdoc />
     public string GetSessionTurnLockPath(string workspacePath, string sessionId)
-        => pathService.Combine(GetSessionRoot(workspacePath, sessionId), ".turn.lock");
+        => pathService.Combine(GetSharpClawRoot(workspacePath), "turn-locks", RequireSingleSegment(sessionId, nameof(sessionId)) + ".lock");
 
     /// <inheritdoc />
     public string GetEventsPath(string workspacePath, string sessionId)
@@ -63,7 +63,7 @@ public sealed class RuntimeStoragePathResolver(
 
     /// <inheritdoc />
     public string GetMutationSetPath(string workspacePath, string sessionId, string mutationSetId)
-        => pathService.Combine(GetMutationsRoot(workspacePath, sessionId), $"{mutationSetId}.json");
+        => pathService.Combine(GetMutationsRoot(workspacePath, sessionId), $"{RequireSingleSegment(mutationSetId, nameof(mutationSetId))}.json");
 
     /// <inheritdoc />
     public string GetWorkspaceActiveSessionPath(string workspacePath)
@@ -75,7 +75,7 @@ public sealed class RuntimeStoragePathResolver(
 
     /// <inheritdoc />
     public string GetShareSnapshotPath(string workspacePath, string shareId)
-        => pathService.Combine(GetSharesRoot(workspacePath), $"{shareId}.json");
+        => pathService.Combine(GetSharesRoot(workspacePath), $"{RequireSingleSegment(shareId, nameof(shareId))}.json");
 
     /// <inheritdoc />
     public string GetWorkspaceTodosPath(string workspacePath)
@@ -139,7 +139,22 @@ public sealed class RuntimeStoragePathResolver(
         var hostContext = hostContextAccessor.Current;
         return string.IsNullOrWhiteSpace(hostContext?.TenantId)
             ? root
-            : pathService.Combine(root, "tenants", SanitizeSegment(hostContext!.TenantId!));
+            : GetTenantRoot(root, hostContext!.TenantId!);
+    }
+
+    private string GetTenantRoot(string root, string tenantId)
+    {
+        var hash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(tenantId)));
+        var slug = SanitizeSegment(tenantId);
+        var destination = pathService.Combine(root, "tenants-v2", $"{slug[..Math.Min(slug.Length, 24)]}-{hash}");
+        var legacy = pathService.Combine(root, "tenants", slug);
+        if (!Directory.Exists(destination) && Directory.Exists(legacy))
+        {
+            throw new InvalidOperationException(
+                $"Legacy tenant storage requires an ownership check. See docs/sessions.md before migrating '{legacy}' to '{destination}'.");
+        }
+
+        return destination;
     }
 
     private string BuildWorkspaceKey(string workspacePath)

@@ -3,6 +3,7 @@ using SharpClaw.Code.Commands.Models;
 using SharpClaw.Code.Commands.Options;
 using SharpClaw.Code.Infrastructure.Abstractions;
 using SharpClaw.Code.Providers.Models;
+using SharpClaw.Code.Protocol.Abstractions;
 using SharpClaw.Code.Protocol.Commands;
 using SharpClaw.Code.Protocol.Operational;
 using SharpClaw.Code.Runtime.Abstractions;
@@ -24,6 +25,18 @@ public sealed class CliCommandFactory(
     IRuntimeCommandService runtimeCommandService,
     OutputRendererDispatcher outputRendererDispatcher)
 {
+    /// <summary>Invokes a CLI command with its selected host context in scope for all storage and catalog operations.</summary>
+    public async Task<int> InvokeAsync(string[] args, IRuntimeHostContextAccessor host,
+        CancellationToken cancellationToken = default)
+    {
+        var command = await CreateRootCommandAsync(cancellationToken).ConfigureAwait(false);
+        var parsed = command.Parse(args);
+        if (parsed.Errors.Count > 0)
+            throw new ArgumentException(string.Join(Environment.NewLine, parsed.Errors.Select(error => error.Message)));
+        using var scope = host.BeginScope(globalCliOptions.ResolveHostContext(parsed));
+        return await parsed.InvokeAsync(new InvocationConfiguration { EnableDefaultExceptionHandler = false }, cancellationToken).ConfigureAwait(false);
+    }
+
     /// <summary>
     /// Creates the root command for the current scaffold.
     /// </summary>

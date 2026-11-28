@@ -16,6 +16,15 @@ Resolved by **`IRuntimeStoragePathResolver`** (`src/SharpClaw.Code.Infrastructur
 
 Creating a session ensures **`.sharpclaw`** exists (`ConversationRuntime.CreateSessionAsync`).
 
+## Upgrading tenant storage
+
+Workspace and user storage use a directory under `tenants-v2` for each tenant. Its name combines up to 24 characters of the old display slug with the full SHA-256 digest of the exact UTF-8 tenant ID. For example, `team+a` and `team-a` have distinct directories. The previous layout could assign both IDs the same slug.
+
+1. Stop all hosts using the storage before upgrading. Session turn locks have moved to `turn-locks/{sessionId}.lock` so they stay in place during a bundle replacement.
+2. Back up the old workspace and user storage, including any SQLite WAL and SHM files. The runtime reports both the legacy directory and the destination when migration is needed.
+3. Verify ownership against your host's tenant registry or backups. If a legacy directory belonged to one tenant, copy it to that tenant's reported destination. If tenants shared the slug, restore each tenant's verified records separately. For a tenant with no prior records, create the empty destination after checking ownership.
+4. Apply the same check to the user profile storage and every workspace storage root in use. Verify session lists and memory under each tenant before restarting writers. Retain the offline backup until verification is complete.
+
 ## Abstractions
 
 - **`ISessionStore`** — `SaveAsync`, `GetByIdAsync`, `GetLatestAsync`, `ListAllAsync` (implementation: **`FileSessionStore`**).
@@ -65,7 +74,9 @@ dotnet run --project src/SharpClaw.Code.Cli -- session import --from ./snap.zip
 dotnet run --project src/SharpClaw.Code.Cli -- session import --from ./snap.zip --replace --attach
 ```
 
-Produces a **zip** with **`SessionBundleManifest`** and a copy of the session tree. **`session import`** extracts into **`.sharpclaw/sessions/{id}/`** (schema **1.0** only). **`--replace`** overwrites an existing session id; **`--attach`** sets **`active-session.json`** after import.
+Schema 1.0 bundles include the session snapshot, ordered event history, checkpoints, and session artifacts. The filesystem and SQLite stores can each export and import this format. Choose the destination backend with `--session-store`. To import the same ID into both backends, use separate workspaces or storage roots because the backends share an artifact directory.
+
+Import validates the manifest and staged payload before taking the session lock and replacing live data. SQLite commits the snapshot and events in one transaction. A recovery record protects the previous artifact directory until installation completes. If a host exits during replacement, resuming a prompt by session ID or retrying the import recovers the interrupted installation. `--attach` sets the active session after a successful import.
 
 REPL: **`/session import <pathToZip>`** (no flags; use CLI for **`--replace`** / **`--attach`**).
 

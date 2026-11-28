@@ -44,6 +44,7 @@ public sealed class ShareSessionService(
         var shareId = session.Metadata is not null
             && session.Metadata.TryGetValue(SharpClawWorkflowMetadataKeys.ShareId, out var existingShareId)
             && !string.IsNullOrWhiteSpace(existingShareId)
+            && (await GetSharedSnapshotAsync(normalizedWorkspace, existingShareId, cancellationToken).ConfigureAwait(false))?.Record.SessionId == sessionId
                 ? existingShareId
                 : $"share-{Guid.NewGuid():N}";
 
@@ -109,7 +110,13 @@ public sealed class ShareSessionService(
             return false;
         }
 
-        fileSystem.TryDeleteFile(storagePathResolver.GetShareSnapshotPath(normalizedWorkspace, shareId));
+        var snapshot = await GetSharedSnapshotAsync(normalizedWorkspace, shareId, cancellationToken).ConfigureAwait(false);
+        var ownsSnapshot = snapshot?.Record.SessionId == sessionId;
+        if (ownsSnapshot)
+        {
+            File.Delete(storagePathResolver.GetShareSnapshotPath(normalizedWorkspace, shareId));
+        }
+
         var metadata = new Dictionary<string, string>(session.Metadata, StringComparer.Ordinal);
         metadata.Remove(SharpClawWorkflowMetadataKeys.ShareId);
         metadata.Remove(SharpClawWorkflowMetadataKeys.ShareUrl);
@@ -122,6 +129,12 @@ public sealed class ShareSessionService(
         };
 
         await sessionStore.SaveAsync(normalizedWorkspace, updated, cancellationToken).ConfigureAwait(false);
+        if (!ownsSnapshot)
+        {
+            // Older forks can retain stale metadata. Nothing was unpublished for this session.
+            return false;
+        }
+
         var shareRemovedEvent = new ShareRemovedEvent(
             EventId: $"event-{Guid.NewGuid():N}",
             SessionId: session.Id,

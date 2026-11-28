@@ -11,7 +11,7 @@ namespace SharpClaw.Code.Sessions.Storage;
 /// </summary>
 public sealed class SqliteScheduledPromptStore(
     IFileSystem fileSystem,
-    IRuntimeStoragePathResolver storagePathResolver) : IScheduledPromptStore
+    IRuntimeStoragePathResolver storagePathResolver) : IAtomicScheduledPromptStore
 {
     /// <inheritdoc />
     public async Task<IReadOnlyList<ScheduledPromptDefinition>> ListAsync(string workspacePath, CancellationToken cancellationToken)
@@ -66,7 +66,14 @@ public sealed class SqliteScheduledPromptStore(
         await using var connection = await SqliteSessionStoreDatabase
             .OpenConnectionAsync(fileSystem, storagePathResolver, workspacePath, cancellationToken)
             .ConfigureAwait(false);
+        await WriteAsync(connection, null, definition, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task WriteAsync(Microsoft.Data.Sqlite.SqliteConnection connection,
+        Microsoft.Data.Sqlite.SqliteTransaction? transaction, ScheduledPromptDefinition definition, CancellationToken cancellationToken)
+    {
         await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
         command.CommandText = """
             INSERT INTO scheduled_prompts(schedule_id, updated_at_utc, enabled, next_run_utc, payload_json)
             VALUES ($scheduleId, $updatedAtUtc, $enabled, $nextRunUtc, $payloadJson)
@@ -82,6 +89,26 @@ public sealed class SqliteScheduledPromptStore(
         command.Parameters.AddWithValue("$nextRunUtc", definition.NextRunUtc?.ToString("O") ?? (object)DBNull.Value);
         command.Parameters.AddWithValue("$payloadJson", JsonSerializer.Serialize(definition, ProtocolJsonContext.Default.ScheduledPromptDefinition));
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public async Task<ScheduledPromptDefinition?> UpdateAsync(string workspacePath, string scheduleId,
+        Func<ScheduledPromptDefinition?, ScheduledPromptDefinition?> update, CancellationToken cancellationToken)
+    {
+        await using var connection = await SqliteSessionStoreDatabase.OpenConnectionAsync(
+            fileSystem, storagePathResolver, workspacePath, cancellationToken).ConfigureAwait(false);
+        using var transaction = connection.BeginTransaction(deferred: false);
+        await using var read = connection.CreateCommand();
+        read.Transaction = transaction;
+        read.CommandText = "SELECT payload_json FROM scheduled_prompts WHERE schedule_id = $id";
+        read.Parameters.AddWithValue("$id", scheduleId);
+        var json = await read.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) as string;
+        var current = json is null ? null : JsonSerializer.Deserialize(json, ProtocolJsonContext.Default.ScheduledPromptDefinition);
+        if (update(current) is not { } updated) return null;
+
+        await WriteAsync(connection, transaction, updated, cancellationToken).ConfigureAwait(false);
+        transaction.Commit();
+        return updated;
     }
 
     /// <inheritdoc />
