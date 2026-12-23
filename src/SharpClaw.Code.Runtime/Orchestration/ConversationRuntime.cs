@@ -137,9 +137,7 @@ public sealed class ConversationRuntime(
             session = refreshed;
         }
 
-        if (explicitPrimaryMode is null && session.Metadata is not null
-            && session.Metadata.TryGetValue(SharpClawWorkflowMetadataKeys.PrimaryMode, out var savedMode)
-            && Enum.TryParse<PrimaryMode>(savedMode, true, out var persistedMode) && Enum.IsDefined(persistedMode))
+        if (explicitPrimaryMode is null && GetSavedPrimaryMode(session) is { } persistedMode)
             request = request with { PrimaryMode = persistedMode };
         session = await EnsurePrimaryModePersistedAsync(workspacePath, session, request.PrimaryMode, cancellationToken).ConfigureAwait(false);
         session = await EnsureApprovalSettingsPersistedAsync(workspacePath, session, request.ApprovalSettings, cancellationToken).ConfigureAwait(false);
@@ -296,8 +294,6 @@ public sealed class ConversationRuntime(
                 Usage = turnRunResult.Usage,
                 Verification = turnRunResult.Verification,
             };
-            ConversationHistoryCache.StoreCompletedTurn(ConversationHistoryCache.Partition(workspacePath, hostContextAccessor.Current, session.Metadata), session.Id, completedTurn);
-
             await AppendRuntimeEventsAsync(
                 workspacePath,
                 session.Id,
@@ -394,6 +390,10 @@ public sealed class ConversationRuntime(
                 runtimeEvents,
                 cancellationToken).ConfigureAwait(false);
 
+            // Only cache the turn for history once its completion is durably recorded, so the in-process cache
+            // never diverges from the persisted log when a later step fails.
+            ConversationHistoryCache.StoreCompletedTurn(ConversationHistoryCache.Partition(workspacePath, hostContextAccessor.Current, session.Metadata), session.Id, completedTurn);
+
             await sessionStore.SaveAsync(workspacePath, session, cancellationToken).ConfigureAwait(false);
             logger.LogInformation("Completed prompt turn {TurnId} for session {SessionId}.", turnId, session.Id);
 
@@ -440,6 +440,7 @@ public sealed class ConversationRuntime(
                 turnId,
                 runtimeEvents,
                 CanceledTurnReason,
+                mutationCheckpointId,
                 CancellationToken.None).ConfigureAwait(false);
             logger.LogWarning(
                 exception,
@@ -457,6 +458,7 @@ public sealed class ConversationRuntime(
                 turnId,
                 runtimeEvents,
                 FormatProviderFailureReason(exception),
+                mutationCheckpointId,
                 CancellationToken.None).ConfigureAwait(false);
             logger.LogError(
                 exception,
@@ -475,6 +477,7 @@ public sealed class ConversationRuntime(
                 turnId,
                 runtimeEvents,
                 string.IsNullOrWhiteSpace(exception.Message) ? FailedTurnReason : exception.Message,
+                mutationCheckpointId,
                 CancellationToken.None).ConfigureAwait(false);
             logger.LogError(
                 exception,
@@ -543,19 +546,25 @@ public sealed class ConversationRuntime(
         var permission = ClampPermissionModeForCustomCommand(context.PermissionMode, definition.PermissionMode);
         // With no caller-selected mode and no command override, leave the mode unspecified so the session's saved mode applies.
         // Otherwise clamp against the caller's mode, falling back to the saved session mode, so markdown cannot leave Plan/Research/Spec.
+        var sessionId = context.SessionId;
         PrimaryMode? primary = null;
         if (context.PrimaryMode is not null || definition.PrimaryModeOverride is not null)
         {
-            var baseline = context.PrimaryMode
-                ?? await ResolveSavedPrimaryModeAsync(workspace, context.SessionId, cancellationToken).ConfigureAwait(false)
-                ?? PrimaryMode.Build;
-            primary = ClampPrimaryModeForCustomCommand(baseline, definition.PrimaryModeOverride);
+            var baseline = context.PrimaryMode;
+            if (baseline is null)
+            {
+                var target = await ResolveSessionAsync(workspace, sessionId, cancellationToken).ConfigureAwait(false);
+                sessionId ??= target?.Id; // Run in the session whose mode was inherited.
+                baseline = GetSavedPrimaryMode(target);
+            }
+
+            primary = ClampPrimaryModeForCustomCommand(baseline ?? PrimaryMode.Build, definition.PrimaryModeOverride);
         }
 
         return await RunPromptAsync(
             new RunPromptRequest(
                 Prompt: expanded,
-                SessionId: context.SessionId,
+                SessionId: sessionId,
                 WorkingDirectory: workspace,
                 PermissionMode: permission,
                 OutputFormat: context.OutputFormat,
@@ -725,15 +734,12 @@ public sealed class ConversationRuntime(
     private static string FormatProviderFailureReason(ProviderExecutionException exception)
         => $"Provider failure ({exception.Kind}): {exception.Message}";
 
-    private async Task<PrimaryMode?> ResolveSavedPrimaryModeAsync(string workspacePath, string? sessionId, CancellationToken cancellationToken)
-    {
-        var session = await ResolveSessionAsync(workspacePath, sessionId, cancellationToken).ConfigureAwait(false);
-        return session?.Metadata is not null
+    private static PrimaryMode? GetSavedPrimaryMode(ConversationSession? session)
+        => session?.Metadata is not null
             && session.Metadata.TryGetValue(SharpClawWorkflowMetadataKeys.PrimaryMode, out var savedMode)
             && Enum.TryParse<PrimaryMode>(savedMode, true, out var persistedMode) && Enum.IsDefined(persistedMode)
                 ? persistedMode
                 : null;
-    }
 
     private async Task<ConversationSession?> ResolveSessionAsync(string workspacePath, string? sessionId, CancellationToken cancellationToken)
     {
@@ -833,6 +839,32 @@ public sealed class ConversationRuntime(
     private async Task<ConversationSession> PreserveInterruptedMutationsAsync(string workspacePath, ConversationSession session, string turnId, IReadOnlyList<FileMutationOperation> operations, string? checkpointId)
     {
         if (operations.Count == 0) return session;
+        try
+        {
+            return await PreserveInterruptedMutationsCoreAsync(workspacePath, session, turnId, operations, checkpointId).ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            // Runs inside failure handlers: it must never prevent the turn failure from being persisted.
+            logger.LogError(exception, "Failed to preserve interrupted edits for session {SessionId}, turn {TurnId}.", session.Id, turnId);
+
+            // Preservation may have saved recovery metadata (checkpoint, mutation set) before failing, e.g. while
+            // publishing the recorded event. Continue from the durable snapshot so the failure save keeps it.
+            try
+            {
+                using var reread = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                return await sessionStore.GetByIdAsync(workspacePath, session.Id, reread.Token).ConfigureAwait(false) ?? session;
+            }
+            catch (Exception rereadException)
+            {
+                logger.LogDebug(rereadException, "Could not re-read session {SessionId} after a preservation failure.", session.Id);
+                return session;
+            }
+        }
+    }
+
+    private async Task<ConversationSession> PreserveInterruptedMutationsCoreAsync(string workspacePath, ConversationSession session, string turnId, IReadOnlyList<FileMutationOperation> operations, string? checkpointId)
+    {
         using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var latest = await sessionStore.GetByIdAsync(workspacePath, session.Id, cleanup.Token).ConfigureAwait(false) ?? session;
         var id = checkpointId ?? CreateIdentifier("checkpoint");
@@ -991,6 +1023,7 @@ public sealed class ConversationRuntime(
         string turnId,
         List<RuntimeEvent> collectedEvents,
         string? reason,
+        string? turnCheckpointId,
         CancellationToken cancellationToken)
     {
         if (session.State == SessionLifecycleState.Archived)
@@ -1005,7 +1038,7 @@ public sealed class ConversationRuntime(
         var failedState = stateMachine.Transition(session.State, RuntimeLifecycleTransition.Fail);
         var failedAtUtc = systemClock.UtcNow;
         var stateBeforeFailure = session.State;
-        var updatedSession = session with
+        var updatedSession = await MergeDurableRecoveryStateAsync(workspacePath, session, turnCheckpointId).ConfigureAwait(false) with
         {
             State = failedState,
             UpdatedAtUtc = failedAtUtc,
@@ -1028,6 +1061,51 @@ public sealed class ConversationRuntime(
 
         await sessionStore.SaveAsync(workspacePath, updatedSession, cancellationToken).ConfigureAwait(false);
         return updatedSession;
+    }
+
+    /// <summary>
+    /// Failure handling may run with an in-memory session that predates recovery data already made durable
+    /// (recorded mutation sets, partial-undo markers, checkpoints). Carry that state over from the stored
+    /// snapshot so recording the failure never hides recoverable edits from undo. A checkpoint this turn
+    /// created (<paramref name="turnCheckpointId"/>) is the newest one and is kept even when the stored snapshot
+    /// still names an older checkpoint; preservation reuses that same id, so the two cannot diverge.
+    /// </summary>
+    private async Task<ConversationSession> MergeDurableRecoveryStateAsync(string workspacePath, ConversationSession session, string? turnCheckpointId)
+    {
+        ConversationSession? durable;
+        try
+        {
+            using var reread = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            durable = await sessionStore.GetByIdAsync(workspacePath, session.Id, reread.Token).ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            logger.LogWarning(exception, "Could not re-read session {SessionId} before recording a turn failure.", session.Id);
+            return session;
+        }
+
+        if (durable?.Metadata is null)
+        {
+            return session;
+        }
+
+        var metadata = CloneMetadata(session.Metadata);
+        foreach (var key in new[] { SharpClawWorkflowMetadataKeys.UndoRedoStateJson, CheckpointMutationCoordinator.PartialMutationKey })
+        {
+            if (durable.Metadata.TryGetValue(key, out var value))
+            {
+                metadata[key] = value;
+            }
+        }
+
+        return session with
+        {
+            Metadata = metadata,
+            LastCheckpointId = turnCheckpointId is not null
+                && string.Equals(session.LastCheckpointId, turnCheckpointId, StringComparison.Ordinal)
+                    ? session.LastCheckpointId
+                    : durable.LastCheckpointId ?? session.LastCheckpointId,
+        };
     }
 
     private async Task<RunPromptRequest> ApplyAgentAndConfigDefaultsAsync(
@@ -1141,7 +1219,8 @@ public sealed class ConversationRuntime(
     }
 
     /// <summary>
-    /// Workspace markdown cannot disable plan mode: if either side is <see cref="PrimaryMode.Plan"/>, plan wins.
+    /// Workspace markdown cannot disable read-only modes: if either side is <see cref="PrimaryMode.Plan"/> or
+    /// <see cref="PrimaryMode.Research"/>, that read-only mode wins (Plan first).
     /// </summary>
     private static PrimaryMode ClampPrimaryModeForCustomCommand(PrimaryMode context, PrimaryMode? commandOverride)
     {

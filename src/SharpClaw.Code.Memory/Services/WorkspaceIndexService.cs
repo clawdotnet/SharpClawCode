@@ -108,6 +108,7 @@ public sealed class WorkspaceIndexService(
                 var name = Path.GetFileName(directory);
                 if (IgnoredDirectories.Contains(name))
                 {
+                    // Symlinked directories (which may loop or escape the workspace) are rejected by IsDirectPath above.
                     continue;
                 }
 
@@ -129,9 +130,9 @@ public sealed class WorkspaceIndexService(
                 string.Equals(path, pathService.GetCanonicalFullPath(path),
                     OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
         }
-        catch (IOException ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
-            return false; // The entry was removed during enumeration.
+            return false; // The entry was removed during enumeration or cannot be read.
         }
     }
 

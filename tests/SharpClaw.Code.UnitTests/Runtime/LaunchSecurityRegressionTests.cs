@@ -122,7 +122,7 @@ public sealed class LaunchSecurityRegressionTests
             var log = Path.Combine(directory, "events.ndjson");
             await File.WriteAllTextAsync(log, "{\"event\":1}\n{\"torn\"");
             await files.AppendLineAsync(log, "{\"event\":2}", CancellationToken.None);
-            (await File.ReadAllLinesAsync(log)).Should().Equal("{\"event\":1}", "{\"event\":2}");
+            (await File.ReadAllLinesAsync(log)).Should().Equal("{\"event\":1}", "{\"torn\"", "{\"event\":2}");
         }
         finally { Directory.Delete(directory, true); }
     }

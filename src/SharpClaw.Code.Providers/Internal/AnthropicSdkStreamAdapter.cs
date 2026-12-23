@@ -25,7 +25,11 @@ internal static class AnthropicSdkStreamAdapter
         string? pendingToolName = null;
         System.Text.StringBuilder? pendingToolInputBuilder = null;
 
-        long inputTokens = 0, outputTokens = 0, cachedTokens = 0, createdCacheTokens = 0;
+        // message_start carries input/cache usage; message_delta carries cumulative output usage.
+        long inputTokens = 0, outputTokens = 0, cacheReadTokens = 0, cacheCreationTokens = 0;
+        var sawUsage = false;
+
+        // Tool calls are held back until the stop reason is known: a truncated response must not execute partial calls.
         var tools = new List<ProviderEvent>();
         string? stopReason = null;
         IAsyncEnumerator<RawMessageStreamEvent>? enumerator = null;
@@ -64,23 +68,30 @@ internal static class AnthropicSdkStreamAdapter
 
                 var ev = enumerator.Current;
 
-                if (ev.TryPickStart(out var start))
+                if (ev.TryPickStart(out var messageStart))
                 {
-                    inputTokens = start.Message.Usage.InputTokens;
-                    createdCacheTokens = start.Message.Usage.CacheCreationInputTokens ?? 0;
-                    outputTokens = start.Message.Usage.OutputTokens;
-                    cachedTokens = start.Message.Usage.CacheReadInputTokens ?? 0;
+                    var startUsage = messageStart.Message.Usage;
+                    inputTokens = Tokens(startUsage.InputTokens);
+                    outputTokens = Tokens(startUsage.OutputTokens);
+                    cacheReadTokens = Tokens(startUsage.CacheReadInputTokens);
+                    cacheCreationTokens = Tokens(startUsage.CacheCreationInputTokens);
+                    sawUsage = true;
                 }
-                else if (ev.TryPickDelta(out var delta))
+                else if (ev.TryPickDelta(out var messageDelta))
                 {
-                    inputTokens = delta.Usage.InputTokens ?? inputTokens;
-                    createdCacheTokens = delta.Usage.CacheCreationInputTokens ?? createdCacheTokens;
-                    outputTokens = delta.Usage.OutputTokens;
-                    cachedTokens = delta.Usage.CacheReadInputTokens ?? cachedTokens;
+                    var deltaUsage = messageDelta.Usage;
+                    outputTokens = Math.Max(outputTokens, Tokens(deltaUsage.OutputTokens));
+                    inputTokens = Math.Max(inputTokens, Tokens(deltaUsage.InputTokens));
+                    cacheReadTokens = Math.Max(cacheReadTokens, Tokens(deltaUsage.CacheReadInputTokens));
+                    cacheCreationTokens = Math.Max(cacheCreationTokens, Tokens(deltaUsage.CacheCreationInputTokens));
+                    sawUsage = true;
+
                     // Read the wire value of the SDK's extensible enum.
-                    var json = System.Text.Json.JsonSerializer.SerializeToElement(delta.Delta);
+                    var json = System.Text.Json.JsonSerializer.SerializeToElement(messageDelta.Delta);
                     if (json.TryGetProperty("stop_reason", out var reason) && reason.ValueKind == System.Text.Json.JsonValueKind.String)
+                    {
                         stopReason = reason.GetString();
+                    }
                 }
                 else if (ev.TryPickContentBlockStart(out var blockStart))
                 {
@@ -108,7 +119,10 @@ internal static class AnthropicSdkStreamAdapter
                     if (pendingToolUseId is not null && pendingToolName is not null && pendingToolInputBuilder is not null)
                     {
                         var toolInputJson = pendingToolInputBuilder.ToString();
-                        tools.Add(ProviderStreamEventFactory.ToolUse(requestId, clock, pendingToolUseId, pendingToolName, string.IsNullOrEmpty(toolInputJson) ? "{}" : toolInputJson));
+                        // Zero-argument tool calls stream no input_json_delta; normalize to an empty object.
+                        tools.Add(ProviderStreamEventFactory.ToolUse(
+                            requestId, clock, pendingToolUseId, pendingToolName,
+                            string.IsNullOrWhiteSpace(toolInputJson) ? "{}" : toolInputJson));
                         pendingToolUseId = null;
                         pendingToolName = null;
                         pendingToolInputBuilder = null;
@@ -116,14 +130,28 @@ internal static class AnthropicSdkStreamAdapter
                 }
                 else if (ev.TryPickStop(out _))
                 {
+                    if (stopReason is "max_tokens" or "refusal")
+                    {
+                        // Retrying cannot help and failing would lose the text already produced, so finish with a visible note.
+                        yield return ProviderStreamEventFactory.Delta(requestId, clock, ProviderStreamEventFactory.DescribeEarlyStop(
+                            stopReason == "max_tokens" ? "the output token limit was reached" : "the model declined to continue",
+                            tools.Count + (pendingToolUseId is null ? 0 : 1)));
+                        yield return ProviderStreamEventFactory.Completed(requestId, clock, BuildUsage());
+                        yield break;
+                    }
+
                     if (stopReason is not ("end_turn" or "tool_use" or "stop_sequence") || pendingToolUseId is not null)
                     {
                         yield return ProviderStreamEventFactory.Failed(requestId, clock, $"Anthropic response is incomplete (stop reason: {stopReason ?? "missing"}); tool calls were discarded.");
                         yield break;
                     }
-                    foreach (var tool in tools) yield return tool;
-                    yield return ProviderStreamEventFactory.Completed(requestId, clock,
-                        new UsageSnapshot(inputTokens + createdCacheTokens + cachedTokens, outputTokens, cachedTokens, inputTokens + createdCacheTokens + cachedTokens + outputTokens, null));
+
+                    foreach (var tool in tools)
+                    {
+                        yield return tool;
+                    }
+
+                    yield return ProviderStreamEventFactory.Completed(requestId, clock, BuildUsage());
                     yield break;
                 }
             }
@@ -137,7 +165,26 @@ internal static class AnthropicSdkStreamAdapter
         }
 
         yield return ProviderStreamEventFactory.Failed(requestId, clock, "Anthropic stream ended before message_stop.");
+
+        UsageSnapshot? BuildUsage()
+        {
+            if (!sawUsage)
+            {
+                return null;
+            }
+
+            // Anthropic reports cache reads/writes separately from input_tokens; fold them into total input.
+            var totalInput = inputTokens + cacheReadTokens + cacheCreationTokens;
+            return new UsageSnapshot(
+                InputTokens: totalInput,
+                OutputTokens: outputTokens,
+                CachedInputTokens: cacheReadTokens,
+                TotalTokens: totalInput + outputTokens,
+                EstimatedCostUsd: null);
+        }
     }
+
+    private static long Tokens(long? value) => value ?? 0L;
 
     private static (string? Text, string? PartialJson) ExtractDeltas(RawContentBlockDelta delta)
     {

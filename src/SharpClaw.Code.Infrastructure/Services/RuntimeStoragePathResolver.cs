@@ -173,7 +173,8 @@ public sealed class RuntimeStoragePathResolver(
     private static string RequireSingleSegment(string value, string parameterName)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(value, parameterName);
-        if (value is "." or ".." || value.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_' or '.')))
+        // Windows strips trailing dots, so "a." would resolve to another session's directory ("a").
+        if (value.EndsWith('.') || value.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_' or '.')))
         {
             throw new ArgumentException($"'{value}' is not a valid identifier; use letters, digits, dots, hyphens, and underscores.", parameterName);
         }

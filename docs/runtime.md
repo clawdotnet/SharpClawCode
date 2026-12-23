@@ -124,7 +124,7 @@ These services are intentionally small and runtime-owned rather than separate or
 
 **`IWorkspaceHttpServer`** / **`WorkspaceHttpServer`** expose a minimal local HTTP surface for editor and automation clients.
 
-The server refuses to start unless `SHARPCLAW_SERVER_TOKEN` holds a secret of at least 32 non-whitespace characters, and every endpoint (including `/s/{shareId}`) requires it as `Authorization: Bearer <secret>` or `X-SharpClaw-Server-Token: <secret>`. Use the header form when `Authorization` carries an OIDC approval identity. Requests with an `Origin` header or an unexpected `Host` are rejected. Request JSON cannot raise the host's permission mode or leave a host-selected Plan/Research mode, and session IDs must be single path segments.
+The server refuses to start unless `SHARPCLAW_SERVER_TOKEN` holds a secret of at least 32 non-whitespace characters, and every endpoint (including `/s/{shareId}`) requires it as `Authorization: Bearer <secret>` or `X-SharpClaw-Server-Token: <secret>`. Use the header form when `Authorization` carries an OIDC approval identity. Requests with an unexpected `Host`, or an `Origin` other than the server itself, are rejected with 403, and request bodies must be `application/json`. Requests cannot choose a tenant: an authenticated principal or a `tenantId` in the body that differs from the host's tenant is rejected with 403. A host without a tenant serves each authenticated principal from that principal's own tenant. Request JSON cannot raise the host's permission mode or leave a host-selected Plan/Research mode, and session IDs must be single path segments.
 
 
 - `POST /v1/prompt`

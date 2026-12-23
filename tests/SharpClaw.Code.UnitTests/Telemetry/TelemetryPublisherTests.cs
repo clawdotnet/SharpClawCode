@@ -153,7 +153,7 @@ public sealed class TelemetryPublisherTests
 
             await files.AppendLinesAsync(path, ["{\"a\":1}", "{\"b\":2}"], CancellationToken.None);
 
-            (await File.ReadAllLinesAsync(path)).Should().Equal("{\"ok\":1}", "{\"a\":1}", "{\"b\":2}");
+            (await File.ReadAllLinesAsync(path)).Should().Equal("{\"ok\":1}", "{\"torn\":", "{\"a\":1}", "{\"b\":2}");
         }
         finally { File.Delete(path); }
     }

@@ -30,14 +30,14 @@ public sealed class PermissionPolicyEngine(
         if (!Enum.IsDefined(context.PermissionMode) || !Enum.IsDefined(context.PrimaryMode))
             return CreateDecision(request.ApprovalScope, context.PermissionMode, false, "Unknown runtime permission or workflow mode.");
 
-        // A rule may tighten policy, but cannot bypass a mode or a later denial.
-        if (context.PermissionMode == PermissionMode.ReadOnly
-            && (request.IsDestructive || request.ApprovalScope is not (ApprovalScope.ToolExecution or ApprovalScope.PromptOutsideWorkspaceRead)))
+        // A rule may tighten policy, but cannot bypass a mode: approval never unlocks what read-only blocks.
+        if (TryGetModeHardDenial(request, context) is { } modeDenial)
         {
-            return CreateDecision(request.ApprovalScope, context.PermissionMode, false, "Read-only mode blocks destructive or elevated tools.");
+            return modeDenial;
         }
 
-        PermissionRuleResult? approval = null;
+        // Evaluate every rule so that a later Deny always beats an earlier RequireApproval or Allow.
+        PermissionRuleResult? pendingApproval = null;
         foreach (var rule in orderedRules)
         {
             var result = await rule.EvaluateAsync(request, context, cancellationToken).ConfigureAwait(false);
@@ -50,21 +50,23 @@ public sealed class PermissionPolicyEngine(
                 case PermissionRuleOutcome.Deny:
                     return CreateDecision(request.ApprovalScope, context.PermissionMode, false, result.Reason);
                 case PermissionRuleOutcome.RequireApproval:
-                    approval = approval is null ? result : PermissionRuleResult.RequireApproval(
-                        CombineReasons(approval.Reason, result.Reason) ?? "Approval required.",
-                        approval.CanRememberApproval && result.CanRememberApproval);
-                    break;
+                    pendingApproval = pendingApproval is null ? result : MergeApprovals(pendingApproval, result);
+                    continue;
                 default:
                     throw new InvalidOperationException($"Unhandled permission rule outcome '{result.Outcome}'.");
             }
         }
 
-        if (approval is not null)
+        if (pendingApproval is not null)
         {
-            return await ResolveApprovalAsync(request, context, approval, cancellationToken).ConfigureAwait(false);
+            return await ResolveApprovalAsync(request, context, pendingApproval, cancellationToken).ConfigureAwait(false);
         }
 
-        if (request.RequiresApproval && context.PermissionMode != PermissionMode.DangerFullAccess)
+        // Workspace-write mode exists to allow workspace edits, so file mutations are settled by the mode below
+        // (which also keeps unattended runs working). Every other approval-flagged tool must be approved.
+        var modeAllowsFileWrites = context.PermissionMode == PermissionMode.WorkspaceWrite
+            && request.ApprovalScope == ApprovalScope.FileSystemWrite;
+        if (request.RequiresApproval && !modeAllowsFileWrites && context.PermissionMode != PermissionMode.DangerFullAccess)
         {
             return await ResolveApprovalAsync(request, context,
                 PermissionRuleResult.RequireApproval(request.ApprovalScope == ApprovalScope.PromptOutsideWorkspaceRead
@@ -72,6 +74,31 @@ public sealed class PermissionPolicyEngine(
         }
 
         return await EvaluateByModeAsync(request, context, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static PermissionRuleResult MergeApprovals(PermissionRuleResult first, PermissionRuleResult second)
+        => new(
+            PermissionRuleOutcome.RequireApproval,
+            CombineReasons(first.Reason, second.Reason),
+            CanRememberApproval: first.CanRememberApproval && second.CanRememberApproval,
+            AllowAutoApproval: first.AllowAutoApproval && second.AllowAutoApproval);
+
+    private static PermissionDecision? TryGetModeHardDenial(ToolExecutionRequest request, PermissionEvaluationContext context)
+    {
+        if (context.PermissionMode != PermissionMode.ReadOnly
+            || request.ApprovalScope == ApprovalScope.PromptOutsideWorkspaceRead)
+        {
+            return null;
+        }
+
+        var allowedInReadOnly = !request.IsDestructive && request.ApprovalScope is ApprovalScope.ToolExecution;
+        return allowedInReadOnly
+            ? null
+            : CreateDecision(
+                request.ApprovalScope,
+                context.PermissionMode,
+                false,
+                $"Permission mode '{context.PermissionMode}' blocks destructive or elevated tools.");
     }
 
     private async Task<PermissionDecision> EvaluateByModeAsync(
@@ -84,6 +111,13 @@ public sealed class PermissionPolicyEngine(
             PermissionMode.ReadOnly => await EvaluateReadOnlyModeAsync(request, context, cancellationToken).ConfigureAwait(false),
             PermissionMode.WorkspaceWrite => request.ApprovalScope switch
             {
+                ApprovalScope.ToolExecution when request.RequiresApproval || request.IsDestructive => await ResolveApprovalAsync(
+                    request,
+                    context,
+                    PermissionRuleResult.RequireApproval(
+                        $"Tool '{request.ToolName}' is marked as requiring approval or destructive.",
+                        canRememberApproval: true),
+                    cancellationToken).ConfigureAwait(false),
                 ApprovalScope.ToolExecution or ApprovalScope.FileSystemWrite => CreateDecision(
                     request.ApprovalScope,
                     context.PermissionMode,
@@ -159,7 +193,10 @@ public sealed class PermissionPolicyEngine(
                 $"Reused remembered approval for '{request.ToolName}'.");
         }
 
-        if (!authenticatedHost && ruleResult.CanRememberApproval && TryResolveAutoApproval(request, context, out var autoApprovedDecision))
+        if (!authenticatedHost
+            && ruleResult.AllowAutoApproval
+            && ruleResult.CanRememberApproval
+            && TryResolveAutoApproval(request, context, out var autoApprovedDecision))
         {
             return autoApprovedDecision;
         }
