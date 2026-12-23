@@ -91,9 +91,12 @@ public sealed class LaunchSecurityRegressionTests
     [Fact]
     public async Task Web_fetch_truncates_oversized_bodies()
     {
-        using var client = new HttpClient(new AcceptNetwork(new string('a', WebFetchService.MaxBodyBytes + 4096)));
+        var limit = new SharpClaw.Code.Web.Configuration.WebFetchOptions().MaxResponseBytes;
+        using var client = new HttpClient(new AcceptNetwork(new string('a', limit + 4096)));
         var service = new WebFetchService(client);
-        (await service.FetchAsync("http://192.0.78.9/", CancellationToken.None)).Content.Length.Should().BeLessThanOrEqualTo(WebFetchService.MaxBodyBytes);
+        var content = (await service.FetchAsync("http://192.0.78.9/", CancellationToken.None)).Content;
+        content.Should().EndWith($"[Response truncated at {limit} bytes.]");
+        content.Length.Should().BeLessThan(limit + 100);
     }
 
     [Fact]

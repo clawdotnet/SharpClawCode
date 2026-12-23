@@ -6,12 +6,14 @@ namespace SharpClaw.Code.Web.Services;
 /// <summary>Restricts web fetch connections to public HTTP destinations, including after DNS resolution.</summary>
 internal static class PublicNetwork
 {
-    internal static void ValidateUri(Uri uri)
+    internal static void ValidateUri(Uri uri, bool allowPrivateNetworkAccess)
     {
-        if (uri.Scheme is not ("http" or "https") || uri.UserInfo.Length > 0
-            || uri.IsLoopback || uri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase)
+        if (uri.Scheme is not ("http" or "https") || uri.UserInfo.Length > 0)
+            throw new HttpRequestException("Web fetch requires an http(s) URL without embedded credentials.");
+        if (allowPrivateNetworkAccess) return;
+        if (uri.IsLoopback || uri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase)
             || (IPAddress.TryParse(uri.DnsSafeHost, out var address) && !IsPublic(address)))
-            throw new HttpRequestException("Web fetch requires a public HTTP(S) destination.");
+            throw new HttpRequestException("Web fetch cannot contact loopback, private, or otherwise non-public addresses.");
     }
 
     internal static bool IsPublic(IPAddress address)
@@ -40,11 +42,16 @@ internal static class PublicNetwork
             && !(bytes[0] == 198 && bytes[1] is 18 or 19);
     }
 
-    internal static SocketsHttpHandler CreateHandler() => new()
+    /// <summary>
+    /// Creates a handler that connects only to vetted public addresses. Redirects are left to the caller so each hop is
+    /// validated, and the proxy is off because the connection would otherwise target the proxy, not the vetted host.
+    /// </summary>
+    internal static SocketsHttpHandler CreateHandler(bool allowPrivateNetworkAccess) => new()
     {
         AllowAutoRedirect = false,
-        UseProxy = false,
-        ConnectCallback = async (context, cancellationToken) =>
+        AutomaticDecompression = DecompressionMethods.All,
+        UseProxy = allowPrivateNetworkAccess,
+        ConnectCallback = allowPrivateNetworkAccess ? null : async (context, cancellationToken) =>
         {
             var addresses = await Dns.GetHostAddressesAsync(context.DnsEndPoint.Host, cancellationToken).ConfigureAwait(false);
             if (addresses.Length == 0 || addresses.Any(address => !IsPublic(address)))
