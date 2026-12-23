@@ -466,6 +466,25 @@ public sealed class PermissionPolicyEngineTests
         approvalService.RequestCount.Should().Be(1);
     }
 
+    /// <summary>
+    /// Workspace-write mode settles workspace file edits itself, so unattended runs can edit files; the same flags on
+    /// another scope, or a deny rule, still stop the tool.
+    /// </summary>
+    [Theory]
+    [InlineData(ApprovalScope.FileSystemWrite, 0)]
+    [InlineData(ApprovalScope.ToolExecution, 1)]
+    [InlineData(ApprovalScope.ShellExecution, 1)]
+    public async Task Workspace_write_mode_prompts_for_flagged_tools_except_file_writes(ApprovalScope scope, int prompts)
+    {
+        var approvals = new StubApprovalService();
+        var engine = CreateEngine(approvals);
+        var request = CreateRequest("flagged_tool", "{}", scope, requiresApproval: true, isDestructive: true);
+
+        (await engine.EvaluateAsync(request, CreateContext(PermissionMode.WorkspaceWrite), CancellationToken.None)).IsAllowed.Should().BeTrue();
+
+        approvals.RequestCount.Should().Be(prompts);
+    }
+
     private static IPermissionPolicyEngine CreateEngine(IApprovalService approvalService)
         => new PermissionPolicyEngine(
             [

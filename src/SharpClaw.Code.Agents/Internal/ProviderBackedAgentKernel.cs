@@ -332,7 +332,12 @@ public sealed class ProviderBackedAgentKernel(
                 if (toolUseEvents.Count == 0)
                 {
                     // A correction arriving during the final stream must not disappear.
-                    messages.Add(new ChatMessage("assistant", [new(ContentBlockKind.Text, string.Concat(iterationTextSegments), null, null, null, null)]));
+                    var finalText = string.Concat(iterationTextSegments);
+                    if (!string.IsNullOrWhiteSpace(finalText))
+                    {
+                        messages.Add(new ChatMessage("assistant", [new(ContentBlockKind.Text, finalText, null, null, null, null)]));
+                    }
+
                     if (iteration + 1 < options.MaxToolIterations && await ApplySteeringAsync().ConfigureAwait(false)) continue;
                     outputSegments.AddRange(iterationTextSegments);
                     break;

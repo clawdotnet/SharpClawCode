@@ -31,6 +31,28 @@ public sealed class ProviderStreamAdapterTests
         events[^1].Kind.Should().Be("completed");
     }
 
+    [Theory]
+    [InlineData("length", "output token limit")]
+    [InlineData("content_filter", "content filter")]
+    public async Task OpenAi_early_stop_keeps_text_and_discards_tool_calls(string finishReason, string note)
+    {
+        async IAsyncEnumerable<ChatResponseUpdate> Stream()
+        {
+            yield return new ChatResponseUpdate(ChatRole.Assistant, [new TextContent("partial")]);
+            yield return new ChatResponseUpdate(ChatRole.Assistant, []) { FinishReason = new ChatFinishReason(finishReason) };
+            yield return new ChatResponseUpdate(ChatRole.Assistant, [new FunctionCallContent("call-1", "bash", new Dictionary<string, object?>())]);
+            yield return new ChatResponseUpdate(ChatRole.Assistant, [new UsageContent(new UsageDetails { InputTokenCount = 10, OutputTokenCount = 2 })]);
+        }
+
+        var events = new List<ProviderEvent>();
+        await foreach (var item in OpenAiMeaiStreamAdapter.AdaptAsync(Stream(), "req", new FixedSystemClock(), CancellationToken.None)) events.Add(item);
+
+        events.Should().NotContain(item => item.ToolName != null);
+        string.Concat(events.Select(item => item.Content)).Should().StartWith("partial").And.Contain(note).And.Contain("1 pending tool call");
+        events[^1].Kind.Should().Be("completed");
+        events[^1].Usage!.TotalTokens.Should().Be(12);
+    }
+
     [Fact]
     public async Task Anthropic_preserves_usage_and_rejects_truncated_tool_calls()
     {

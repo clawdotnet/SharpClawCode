@@ -100,6 +100,12 @@ public sealed class ApprovalAuthIntegrationTests
             using var wrongTenantPromptResponse = await httpClient.SendAsync(wrongTenantPromptRequest, CancellationToken.None);
             wrongTenantPromptResponse.StatusCode.Should().Be(HttpStatusCode.Forbidden);
             (await ReadErrorAsync(wrongTenantPromptResponse)).Should().Contain("does not match");
+
+            // The body cannot pick another tenant either, even for a principal of the right one.
+            using var wrongBodyTenantRequest = BuildPromptRequest(outsideFile, tenantId: "tenant-b");
+            wrongBodyTenantRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", authority.CreateToken("alice", "tenant-a"));
+            using var wrongBodyTenantResponse = await httpClient.SendAsync(wrongBodyTenantRequest, CancellationToken.None);
+            wrongBodyTenantResponse.StatusCode.Should().Be(HttpStatusCode.Forbidden);
         }
         finally
         {
