@@ -35,6 +35,7 @@ public sealed class WorkspaceIndexService(
     public async Task<WorkspaceIndexRefreshResult> RefreshAsync(string workspaceRoot, CancellationToken cancellationToken)
     {
         var normalizedRoot = pathService.GetFullPath(workspaceRoot);
+        var canonicalRoot = TryResolveCanonicalPath(normalizedRoot);
         var files = EnumerateCandidateFiles(normalizedRoot).ToArray();
         var chunks = new List<IndexedWorkspaceChunk>();
         var symbols = new List<IndexedWorkspaceSymbol>();
@@ -50,7 +51,14 @@ public sealed class WorkspaceIndexService(
                 continue;
             }
 
-            var content = await fileSystem.ReadAllTextIfExistsAsync(filePath, cancellationToken).ConfigureAwait(false);
+            var content = await ReadWorkspaceFileAsync(normalizedRoot, canonicalRoot, filePath, cancellationToken).ConfigureAwait(false);
+            if (content is null)
+            {
+                // The file vanished, or a symlink was swapped in after enumeration: never index what it points at.
+                skipped.Add(Relativize(normalizedRoot, filePath));
+                continue;
+            }
+
             if (string.IsNullOrWhiteSpace(content))
             {
                 continue;
@@ -131,6 +139,137 @@ public sealed class WorkspaceIndexService(
         {
             return true;
         }
+    }
+
+    /// <summary>
+    /// Reads a workspace file only if the file that was actually opened is still the regular file inside
+    /// the workspace that enumeration found. Enumeration skips symlinks, but a link can be swapped in for the
+    /// file, or for one of its directories, between that check and the open; reading through it would copy
+    /// content from outside the workspace into the index.
+    /// </summary>
+    /// <returns>The file text, or <see langword="null"/> when the file is gone or no longer safe to read.</returns>
+    internal static async Task<string?> ReadWorkspaceFileAsync(
+        string root,
+        string? canonicalRoot,
+        string filePath,
+        CancellationToken cancellationToken)
+    {
+        FileStream stream;
+        try
+        {
+            // FileShare.Read without Delete: on Windows the file cannot be renamed or replaced, and none of its
+            // parent directories renamed, while this handle is open, so the checks below cannot go stale there.
+            stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 4096, FileOptions.Asynchronous);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+
+        await using (stream.ConfigureAwait(false))
+        {
+            if (!OpenedFileIsInsideWorkspace(stream, root, canonicalRoot, filePath))
+            {
+                return null;
+            }
+
+            using var reader = new StreamReader(stream, detectEncodingFromByteOrderMarks: true);
+            try
+            {
+                return await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (IOException)
+            {
+                return null;
+            }
+        }
+    }
+
+    private static bool OpenedFileIsInsideWorkspace(FileStream stream, string root, string? canonicalRoot, string filePath)
+    {
+        if (OperatingSystem.IsLinux() && canonicalRoot is not null)
+        {
+            // Ask the kernel where the open descriptor really points; this cannot be raced.
+            string? openedPath = null;
+            try
+            {
+                var descriptor = stream.SafeFileHandle.DangerousGetHandle().ToInt64();
+                openedPath = new FileInfo($"/proc/self/fd/{descriptor}").LinkTarget;
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+            }
+
+            if (openedPath is not null)
+            {
+                var expected = Path.Combine(canonicalRoot, Path.GetRelativePath(root, filePath));
+                return string.Equals(openedPath, expected, StringComparison.Ordinal);
+            }
+        }
+
+        // Elsewhere, check that no component between the root and the file is a link now that the file is open.
+        // This is exact on Windows (see the share mode above); on other Unix systems it narrows the window to
+        // the time between the open and this check.
+        var current = root;
+        foreach (var segment in Path.GetRelativePath(root, filePath).Split(
+                     [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar],
+                     StringSplitOptions.RemoveEmptyEntries))
+        {
+            current = Path.Combine(current, segment);
+            if (IsReparsePoint(current))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Resolves every symlink in <paramref name="path"/>, so it can be compared with the path the kernel
+    /// reports for an open file. Returns <see langword="null"/> when that is not possible.
+    /// </summary>
+    internal static string? TryResolveCanonicalPath(string path)
+    {
+        try
+        {
+            return ResolveCanonicalPath(Path.GetFullPath(path), depth: 0);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            return null;
+        }
+    }
+
+    private static string? ResolveCanonicalPath(string fullPath, int depth)
+    {
+        if (depth > 32)
+        {
+            return null;
+        }
+
+        var pathRoot = Path.GetPathRoot(fullPath) ?? string.Empty;
+        var current = pathRoot;
+        foreach (var segment in fullPath[pathRoot.Length..].Split(
+                     [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar],
+                     StringSplitOptions.RemoveEmptyEntries))
+        {
+            current = Path.Combine(current, segment);
+            var target = new FileInfo(current).ResolveLinkTarget(returnFinalTarget: true);
+            if (target is not null)
+            {
+                // The link's target may itself sit under linked directories.
+                var resolved = ResolveCanonicalPath(target.FullName, depth + 1);
+                if (resolved is null)
+                {
+                    return null;
+                }
+
+                current = resolved;
+            }
+        }
+
+        return current;
     }
 
     private static bool IsTextCandidate(string filePath)
