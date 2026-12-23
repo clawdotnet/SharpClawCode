@@ -9,6 +9,7 @@ using SharpClaw.Code.Runtime.Abstractions;
 using SharpClaw.Code.Runtime.Mutations;
 using SharpClaw.Code.Runtime.Orchestration;
 using SharpClaw.Code.Sessions.Abstractions;
+using SharpClaw.Code.Sessions.Concurrency;
 using SharpClaw.Code.Sessions.Storage;
 
 namespace SharpClaw.Code.Runtime.Export;
@@ -211,7 +212,8 @@ public sealed class PortableSessionBundleService(
         {
             token.ThrowIfCancellationRequested();
             var name = Path.GetFileName(file);
-            if ((isRoot && name is ("session.json" or "events.ndjson")) || name.EndsWith(".lock", StringComparison.Ordinal)) continue;
+            if ((isRoot && name is ("session.json" or "events.ndjson" or SessionUpdateScope.OverlayFileName))
+                || name.EndsWith(".lock", StringComparison.Ordinal)) continue;
             if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0)
                 throw new InvalidDataException("Session bundles cannot include linked files.");
             await fileSystem.CopyFileAsync(file, Path.Combine(destination, name), token).ConfigureAwait(false);

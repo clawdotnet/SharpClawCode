@@ -20,6 +20,7 @@ using SharpClaw.Code.Runtime.Mutations;
 using SharpClaw.Code.Runtime.Turns;
 using SharpClaw.Code.Runtime.Workflow;
 using SharpClaw.Code.Sessions.Abstractions;
+using SharpClaw.Code.Sessions.Concurrency;
 using SharpClaw.Code.Sessions.Storage;
 using SharpClaw.Code.Telemetry;
 using SharpClaw.Code.Telemetry.Abstractions;
@@ -129,6 +130,10 @@ public sealed class ConversationRuntime(
         }
 
         await using var sessionLock = await sessionTurnLock.AcquireAsync(workspacePath, session.Id, cancellationToken).ConfigureAwait(false);
+
+        // Start a fresh concurrent-edit overlay *before* re-reading: edits made earlier are in the snapshot we
+        // are about to read, and edits made from now on are recorded and carried into this turn's saves.
+        await SessionUpdateScope.ResetOverlayAsync(fileSystem, storagePathResolver, workspacePath, session.Id, cancellationToken).ConfigureAwait(false);
 
         // Re-read the session inside the lock so the turn sequence read-modify-write is consistent across concurrent prompts.
         var refreshed = await sessionStore.GetByIdAsync(workspacePath, session.Id, cancellationToken).ConfigureAwait(false);
@@ -489,6 +494,15 @@ public sealed class ConversationRuntime(
         finally
         {
             mutationJournal?.End(session.Id, turnId);
+            try
+            {
+                // The turn's final state now includes every concurrent edit; start the next window clean.
+                await SessionUpdateScope.ResetOverlayAsync(fileSystem, storagePathResolver, workspacePath, session.Id, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                logger.LogDebug(exception, "Could not reset the concurrent-edit overlay for session {SessionId}.", session.Id);
+            }
         }
     }
 

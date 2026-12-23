@@ -2,6 +2,7 @@ using System.Text.Json;
 using SharpClaw.Code.Infrastructure.Abstractions;
 using SharpClaw.Code.Protocol.Events;
 using SharpClaw.Code.Protocol.Models;
+using SharpClaw.Code.Sessions.Concurrency;
 using SharpClaw.Code.Sessions.Storage;
 
 namespace SharpClaw.Code.Runtime.Export;
@@ -15,7 +16,16 @@ public sealed class SessionBundleInstaller(IFileSystem files, IRuntimeStoragePat
     // Kept outside both the live tree and disposable staging. A process exit can interrupt either rename.
     private sealed record InstallIntent(string Generation, bool HadDirectory, bool Sqlite);
 
-    internal async Task InstallAsync(string workspace, string payload, ConversationSession session, IReadOnlyList<RuntimeEvent> events,
+    // Out-of-turn edits (todos, preferences) do not take the turn lock, so the swap also holds the snapshot lock they use.
+    internal Task InstallAsync(string workspace, string payload, ConversationSession session, IReadOnlyList<RuntimeEvent> events,
+        bool sqlite, bool replace, CancellationToken token)
+        => SessionUpdateScope.RunAsync(files, paths, workspace, session.Id, async cancellationToken =>
+        {
+            await InstallCoreAsync(workspace, payload, session, events, sqlite, replace, cancellationToken).ConfigureAwait(false);
+            return true;
+        }, token);
+
+    private async Task InstallCoreAsync(string workspace, string payload, ConversationSession session, IReadOnlyList<RuntimeEvent> events,
         bool sqlite, bool replace, CancellationToken token)
     {
         var target = paths.GetSessionRoot(workspace, session.Id);
@@ -60,7 +70,16 @@ public sealed class SessionBundleInstaller(IFileSystem files, IRuntimeStoragePat
         }
     }
 
-    internal async Task RecoverAsync(string workspace, string sessionId)
+    internal Task RecoverAsync(string workspace, string sessionId)
+        => HasPendingInstall(workspace, sessionId)
+            ? SessionUpdateScope.RunAsync(files, paths, workspace, sessionId, async _ =>
+            {
+                await RecoverCoreAsync(workspace, sessionId).ConfigureAwait(false);
+                return true;
+            }, CancellationToken.None)
+            : Task.CompletedTask;
+
+    private async Task RecoverCoreAsync(string workspace, string sessionId)
     {
         var journal = Journal(workspace, sessionId);
         var intentPath = Path.Combine(journal, "intent.json");
