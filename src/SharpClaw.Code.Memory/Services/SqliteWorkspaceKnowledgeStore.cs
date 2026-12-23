@@ -160,6 +160,51 @@ public sealed class SqliteWorkspaceKnowledgeStore(
     }
 
     /// <inheritdoc />
+    public async Task<IReadOnlyList<WorkspaceSearchHit>> SearchChunksSemanticAsync(
+        string workspaceRoot, string query, int limit, CancellationToken cancellationToken)
+    {
+        if (limit <= 0) return [];
+        var queryVector = HashTextEmbeddingService.Embed(query);
+        await using var connection = await OpenWorkspaceConnectionAsync(workspaceRoot, cancellationToken).ConfigureAwait(false);
+        connection.CreateFunction<string, double>("sharpclaw_cosine", embedding =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return HashTextEmbeddingService.Cosine(queryVector, HashTextEmbeddingService.Deserialize(embedding));
+        }, isDeterministic: true);
+        try
+        {
+            // SQLite retains only the top LIMIT row IDs before looking up excerpts.
+            await using var command = connection.CreateCommand();
+            command.CommandText = """
+                WITH winners AS MATERIALIZED (
+                    SELECT rowid AS id, sharpclaw_cosine(embedding) AS score
+                    FROM indexed_chunks ORDER BY score DESC, rowid LIMIT $limit
+                )
+                SELECT c.path, c.excerpt, c.start_line, c.end_line, w.score
+                FROM winners w JOIN indexed_chunks c ON c.rowid = w.id
+                WHERE w.score > 0 ORDER BY w.score DESC, w.id;
+                """;
+            command.Parameters.AddWithValue("$limit", limit);
+            var hits = new List<WorkspaceSearchHit>();
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                hits.Add(new(reader.GetString(0), WorkspaceSearchHitKind.Semantic, reader.GetDouble(4),
+                    reader.GetString(1), null, null, reader.GetInt32(2), reader.GetInt32(3)));
+            }
+            return hits;
+        }
+        catch (SqliteException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(cancellationToken);
+        }
+        finally
+        {
+            connection.CreateFunction<string, double>("sharpclaw_cosine", null);
+        }
+    }
+
+    /// <inheritdoc />
     public async Task<IReadOnlyList<IndexedWorkspaceChunk>> ListChunksAsync(string workspaceRoot, CancellationToken cancellationToken)
     {
         await using var connection = await OpenWorkspaceConnectionAsync(workspaceRoot, cancellationToken).ConfigureAwait(false);
@@ -470,13 +515,16 @@ public sealed class SqliteWorkspaceKnowledgeStore(
         {
             DataSource = dbPath,
             Mode = SqliteOpenMode.ReadWriteCreate,
-            Cache = SqliteCacheMode.Shared,
+            Cache = SqliteCacheMode.Private,
         }.ToString();
         connectionPools.TryAdd(connectionString, 0);
         var connection = new SqliteConnection(connectionString);
         try
         {
             await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+            await using var pragma = connection.CreateCommand();
+            pragma.CommandText = "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;";
+            await pragma.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
             await EnsureSchemaAsync(connection, cancellationToken).ConfigureAwait(false);
             return connection;
         }
@@ -677,7 +725,7 @@ public sealed class SqliteWorkspaceKnowledgeStore(
             .Split([' ', '\r', '\n', '\t'], StringSplitOptions.RemoveEmptyEntries)
             .Select(static token => new string(token.Where(static character => char.IsLetterOrDigit(character) || character == '_').ToArray()))
             .Where(static token => !string.IsNullOrWhiteSpace(token))
-            .Select(static token => token.EndsWith('*') ? token : $"{token}*");
+            .Select(static token => $"\"{token}\"*");
 
         return string.Join(" ", tokens);
     }

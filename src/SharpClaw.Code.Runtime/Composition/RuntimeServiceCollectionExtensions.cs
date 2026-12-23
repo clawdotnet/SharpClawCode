@@ -148,6 +148,7 @@ public static class RuntimeServiceCollectionExtensions
         services.AddSingleton<MutationWorkspaceApplier>();
         services.AddSingleton<CheckpointMutationCoordinator>();
         services.AddSingleton<ISessionCoordinator, SessionCoordinator>();
+        services.AddSingleton<SessionBundleInstaller>();
         services.AddSingleton<IPortableSessionBundleService, PortableSessionBundleService>();
         services.AddSingleton<ICustomCommandMarkdownParser, CustomCommandMarkdownParser>();
         services.AddSingleton<ICustomCommandDiscoveryService, CustomCommandDiscoveryService>();
@@ -185,6 +186,9 @@ public static class RuntimeServiceCollectionExtensions
         services.AddSingleton<ITurnRunner, DefaultTurnRunner>();
         services.AddSingleton<IRuntimeStateMachine, DefaultRuntimeStateMachine>();
         AddOperationalDiagnostics(services);
+        services.AddSingleton<Orchestration.SessionTurnLock>();
+        services.AddSingleton<Orchestration.RuntimeDiagnosticsCommands>();
+        services.AddSingleton<Orchestration.SessionAdminCommands>();
         services.AddSingleton<Orchestration.ConversationRuntime>();
         services.AddSingleton<IConversationRuntime>(serviceProvider => serviceProvider.GetRequiredService<Orchestration.ConversationRuntime>());
         services.AddSingleton<IRuntimeCommandService>(serviceProvider => serviceProvider.GetRequiredService<Orchestration.ConversationRuntime>());

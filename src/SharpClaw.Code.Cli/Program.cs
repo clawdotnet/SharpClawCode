@@ -1,16 +1,27 @@
 using Microsoft.Extensions.DependencyInjection;
 using SharpClaw.Code.Cli;
 using SharpClaw.Code.Commands;
-using System.CommandLine;
+using SharpClaw.Code.Protocol.Abstractions;
+using SharpClaw.Code.Protocol.Commands;
+using SharpClaw.Code.Protocol.Enums;
 
 using var host = CliHostBuilder.BuildHost(args);
-var commandFactory = host.Services.GetRequiredService<CliCommandFactory>();
-var rootCommand = await commandFactory.CreateRootCommandAsync();
-var parsed = rootCommand.Parse(args);
-// MCP owns its transport lifetime. Starting Runtime would also start schedulers and outbound clients.
-var isMcpServer = parsed.CommandResult.Command.Name == "serve"
-    && parsed.CommandResult.Parent is System.CommandLine.Parsing.CommandResult parent
-    && parent.Command.Name == "mcp";
-if (!isMcpServer) await host.StartAsync();
-try { return await parsed.InvokeAsync(); }
-finally { if (!isMcpServer) await host.StopAsync(); }
+var renderer = host.Services.GetRequiredService<OutputRendererDispatcher>();
+var format = args.Where((value, index) => index > 0 && args[index - 1] == "--output-format").LastOrDefault() == "json"
+    || args.Contains("--output-format=json") ? OutputFormat.Json : OutputFormat.Text;
+try
+{
+    // Commands own their runtime lifetime. ConsoleLifetime would cancel the REPL itself on Ctrl+C.
+    return await host.Services.GetRequiredService<CliCommandFactory>()
+        .InvokeAsync(args, host.Services.GetRequiredService<IRuntimeHostContextAccessor>());
+}
+catch (OperationCanceledException)
+{
+    await renderer.RenderCommandResultAsync(new CommandResult(false, 130, format, "Operation cancelled.", null), format, CancellationToken.None);
+    return 130;
+}
+catch (Exception exception)
+{
+    await renderer.RenderCommandResultAsync(new CommandResult(false, 1, format, exception.Message, null), format, CancellationToken.None);
+    return 1;
+}
