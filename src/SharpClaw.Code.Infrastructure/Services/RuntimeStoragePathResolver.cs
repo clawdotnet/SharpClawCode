@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using Microsoft.Data.Sqlite;
 using SharpClaw.Code.Infrastructure.Abstractions;
 using SharpClaw.Code.Protocol.Abstractions;
 
@@ -23,6 +24,7 @@ public sealed class RuntimeStoragePathResolver(
     bool? caseInsensitivePaths = null) : IRuntimeStoragePathResolver
 {
     private const string AliasSuffix = ".alias";
+    private const string SessionStoreDatabaseFileName = "session-store.db";
     private static readonly TimeSpan AliasLockTimeout = TimeSpan.FromSeconds(10);
     private static readonly Regex WorkspaceKeyPattern = new("^(?<slug>.+)-(?<hash>[0-9a-f]{12})$", RegexOptions.CultureInvariant);
 
@@ -136,7 +138,7 @@ public sealed class RuntimeStoragePathResolver(
 
     /// <inheritdoc />
     public string GetSessionStoreDatabasePath(string workspacePath)
-        => pathService.Combine(GetSharpClawRoot(workspacePath), "session-store.db");
+        => pathService.Combine(GetSharpClawRoot(workspacePath), SessionStoreDatabaseFileName);
 
     /// <inheritdoc />
     public string GetToolPackagesRoot(string workspacePath)
@@ -322,7 +324,7 @@ public sealed class RuntimeStoragePathResolver(
             yield break;
         }
 
-        // sessions/<id>/session.json, and tenants(-v2)/<tenant>/sessions/<id>/session.json.
+        // sessions/<id>/session.json or session-store.db, directly or under tenants(-v2)/<tenant>.
         var options = new EnumerationOptions
         {
             RecurseSubdirectories = true,
@@ -332,34 +334,91 @@ public sealed class RuntimeStoragePathResolver(
         };
         foreach (var snapshot in Directory.EnumerateFiles(sharpClawRoot, "session.json", options))
         {
-            string? recorded = null;
+            string? recorded;
             try
             {
                 using var stream = File.OpenRead(snapshot);
                 using var document = JsonDocument.Parse(stream);
-                if (document.RootElement.ValueKind == JsonValueKind.Object)
-                {
-                    foreach (var property in document.RootElement.EnumerateObject())
-                    {
-                        if ((property.NameEquals("workingDirectory") || property.NameEquals("repositoryRoot"))
-                            && property.Value.ValueKind == JsonValueKind.String)
-                        {
-                            recorded = property.Value.GetString();
-                            break;
-                        }
-                    }
-                }
+                recorded = ReadRecordedWorkspacePath(document);
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException)
             {
                 continue;
             }
 
-            if (!string.IsNullOrWhiteSpace(recorded) && Path.IsPathFullyQualified(recorded))
+            if (recorded is not null)
             {
                 yield return recorded;
             }
         }
+
+        foreach (var database in Directory.EnumerateFiles(sharpClawRoot, SessionStoreDatabaseFileName, options))
+        {
+            foreach (var recorded in ReadDatabaseWorkspacePaths(database))
+            {
+                yield return recorded;
+            }
+        }
+    }
+
+    /// <summary>Reads the workspace paths of sessions kept in a SQLite session store, without changing it.</summary>
+    private static List<string> ReadDatabaseWorkspacePaths(string databasePath)
+    {
+        var paths = new List<string>();
+        try
+        {
+            using var connection = new SqliteConnection(new SqliteConnectionStringBuilder
+            {
+                DataSource = databasePath,
+                Mode = SqliteOpenMode.ReadOnly,
+                Pooling = false,
+            }.ToString());
+            connection.Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = "SELECT payload_json FROM sessions;";
+            using var reader = command.ExecuteReader();
+            while (reader.Read())
+            {
+                try
+                {
+                    using var document = JsonDocument.Parse(reader.GetString(0));
+                    if (ReadRecordedWorkspacePath(document) is { } recorded)
+                    {
+                        paths.Add(recorded);
+                    }
+                }
+                catch (JsonException)
+                {
+                    // One unreadable session does not hide the others.
+                }
+            }
+        }
+        catch (SqliteException)
+        {
+            // Not a readable session store; the paths found so far still count.
+        }
+
+        return paths;
+    }
+
+    private static string? ReadRecordedWorkspacePath(JsonDocument document)
+    {
+        if (document.RootElement.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        foreach (var property in document.RootElement.EnumerateObject())
+        {
+            if ((property.NameEquals("workingDirectory") || property.NameEquals("repositoryRoot"))
+                && property.Value.ValueKind == JsonValueKind.String)
+            {
+                var recorded = property.Value.GetString();
+                return !string.IsNullOrWhiteSpace(recorded) && Path.IsPathFullyQualified(recorded) ? recorded : null;
+            }
+        }
+
+        return null;
     }
 
     private static void WriteAlias(string aliasPath, string target)
@@ -378,7 +437,8 @@ public sealed class RuntimeStoragePathResolver(
             {
                 return new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.DeleteOnClose);
             }
-            catch (IOException) when (DateTime.UtcNow < deadline)
+            // Windows reports a lock file whose deletion is pending as access denied.
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException && DateTime.UtcNow < deadline)
             {
                 Thread.Sleep(25);
             }

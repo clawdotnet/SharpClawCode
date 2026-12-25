@@ -182,6 +182,47 @@ public sealed class LaunchSecurityRegressionTests
         result.StandardOutput.Should().Contain("started");
     }
 
+    [Fact]
+    public async Task Read_only_files_are_not_replaced()
+    {
+        // Root may write to any file, so there is nothing to refuse.
+        if (OperatingSystem.IsWindows() || Environment.IsPrivilegedProcess) return;
+        var path = Path.GetTempFileName();
+        try
+        {
+            await File.WriteAllTextAsync(path, "locked");
+            File.SetUnixFileMode(path, UnixFileMode.UserRead);
+
+            await FluentActions.Awaiting(() => new LocalFileSystem().WriteAllTextAsync(path, "changed", CancellationToken.None))
+                .Should().ThrowAsync<UnauthorizedAccessException>();
+
+            (await File.ReadAllTextAsync(path)).Should().Be("locked");
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
+    public async Task Stalled_response_bodies_time_out_without_looking_like_a_cancellation()
+    {
+        using var client = new HttpClient(new StalledBody()) { Timeout = TimeSpan.FromMilliseconds(200) };
+        var fetch = new WebFetchService(client);
+        var search = new WebSearchService(client, Microsoft.Extensions.Options.Options.Create(new SharpClaw.Code.Web.Configuration.WebSearchOptions()));
+
+        await FluentActions.Awaiting(() => fetch.FetchAsync("https://example.com/", CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10)))
+            .Should().ThrowAsync<TimeoutException>().WithMessage("*did not finish within*");
+        await FluentActions.Awaiting(() => search.SearchAsync("query", null, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10)))
+            .Should().ThrowAsync<TimeoutException>().WithMessage("*did not finish within*");
+    }
+
+    private sealed class StalledBody : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new StreamContent(new System.IO.Pipelines.Pipe().Reader.AsStream())
+            });
+    }
+
     private sealed class RejectNetwork : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)

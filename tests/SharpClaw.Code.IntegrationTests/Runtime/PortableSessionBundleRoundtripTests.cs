@@ -68,6 +68,31 @@ public sealed class PortableSessionBundleRoundtripTests
         (await events.ReadAllAsync(target, id, default)).Select(e => e.EventId).Should().Equal(eventIds);
     }
 
+    /// <summary>A crash mid-append leaves a torn line in the log for good; the session must stay portable.</summary>
+    [Theory]
+    [InlineData(SessionStoreKind.FileSystem)]
+    [InlineData(SessionStoreKind.Sqlite)]
+    public async Task Torn_log_line_does_not_block_export_or_import(SessionStoreKind targetKind)
+    {
+        var source = CreateTemporaryWorkspace();
+        var target = CreateTemporaryWorkspace();
+        using var services = CreateServiceProvider();
+        var runtime = services.GetRequiredService<IConversationRuntime>();
+        var bundles = services.GetRequiredService<IPortableSessionBundleService>();
+        var events = services.GetRequiredService<IEventStore>();
+        var paths = services.GetRequiredService<IRuntimeStoragePathResolver>();
+        var host = services.GetRequiredService<IRuntimeHostContextAccessor>();
+        var run = await runtime.RunPromptAsync(new("bundle me", null, source, PermissionMode.WorkspaceWrite, OutputFormat.Text, null), default);
+        var eventIds = (await events.ReadAllAsync(source, run.Session.Id, default)).Select(e => e.EventId).ToArray();
+        await File.AppendAllTextAsync(paths.GetEventsPath(source, run.Session.Id), "{\"$type\":\"turnSta\n");
+
+        var zip = await bundles.CreateBundleZipAsync(source, run.Session.Id, null, default);
+        using var destination = host.BeginScope(new("destination", SessionStoreKind: targetKind));
+        await bundles.ImportBundleZipAsync(target, zip, false, default);
+
+        (await events.ReadAllAsync(target, run.Session.Id, default)).Select(e => e.EventId).Should().Equal(eventIds);
+    }
+
     /// <summary>Invalid manifest paths are rejected before replacement touches the live session.</summary>
     [Fact]
     public async Task Import_validates_manifest_paths_before_replacement()

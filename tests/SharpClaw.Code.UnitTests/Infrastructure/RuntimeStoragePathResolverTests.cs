@@ -118,6 +118,34 @@ public sealed class RuntimeStoragePathResolverTests
     }
 
     [Fact]
+    public void Legacy_root_with_sqlite_sessions_should_be_adopted_for_another_casing()
+    {
+        var original = Path.Combine(userRoot, "Work", "Repo");
+        using var scope = accessor.BeginScope(new RuntimeHostContext("test-host", StorageRoot: Path.Combine(userRoot, "hosted-legacy-sqlite")));
+        try
+        {
+            var legacy = new RuntimeStoragePathResolver(pathService, new FixedUserProfilePaths(userRoot), accessor, caseInsensitivePaths: false);
+            var databasePath = legacy.GetSessionStoreDatabasePath(original);
+            Directory.CreateDirectory(Path.GetDirectoryName(databasePath)!);
+            using (var connection = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={databasePath};Pooling=False"))
+            {
+                connection.Open();
+                using var command = connection.CreateCommand();
+                command.CommandText = "CREATE TABLE sessions (payload_json TEXT NOT NULL); INSERT INTO sessions VALUES ('not json'), ($payload);";
+                command.Parameters.AddWithValue("$payload", $$"""{"workingDirectory":{{System.Text.Json.JsonSerializer.Serialize(original)}}}""");
+                command.ExecuteNonQuery();
+            }
+
+            CreateFoldingResolver().GetSharpClawRoot(Path.Combine(userRoot, "work", "repo"))
+                .Should().Be(legacy.GetSharpClawRoot(original));
+        }
+        finally
+        {
+            Directory.Delete(userRoot, recursive: true);
+        }
+    }
+
+    [Fact]
     public void Several_legacy_roots_for_one_workspace_should_be_refused()
     {
         var storageRoot = Path.Combine(userRoot, "hosted-legacy-ambiguous");

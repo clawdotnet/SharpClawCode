@@ -49,6 +49,5 @@ public interface ITodoService
         string sessionId,
         string ownerAgentId,
         IReadOnlyList<ManagedTodoSeed> desiredTodos,
-        CancellationToken cancellationToken,
-        bool assumeSessionLockHeld = false);
+        CancellationToken cancellationToken);
 }

@@ -62,6 +62,37 @@ public sealed class ConcurrencySafeSessionStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task Copy_read_between_two_edits_does_not_undo_the_second()
+    {
+        var seeded = await SeedAsync(new Dictionary<string, string> { ["trusted"] = "both" });
+
+        await EditAsync(session => With(session, "trusted", "one"));
+        var midCopy = await store.GetByIdAsync(workspace, seeded.Id, CancellationToken.None);
+        await EditAsync(session => With(session, "trusted", "none"));
+        await store.SaveAsync(workspace, With(midCopy!, "undo", "done"), CancellationToken.None);
+
+        var persisted = await store.GetByIdAsync(workspace, seeded.Id, CancellationToken.None);
+        persisted!.Metadata!["trusted"].Should().Be("none", "the saver never changed this key; its copy was only stale");
+        persisted.Metadata["undo"].Should().Be("done");
+    }
+
+    [Fact]
+    public async Task Edit_back_to_an_earlier_value_is_the_latest_value()
+    {
+        var seeded = await SeedAsync(new Dictionary<string, string> { ["trusted"] = "a" });
+
+        await EditAsync(session => With(session, "trusted", "b"));
+        var midCopy = await store.GetByIdAsync(workspace, seeded.Id, CancellationToken.None);
+        await EditAsync(session => With(session, "trusted", "c"));
+        await EditAsync(session => With(session, "trusted", "b"));
+        await store.SaveAsync(workspace, midCopy!, CancellationToken.None);
+        await store.SaveAsync(workspace, seeded, CancellationToken.None);
+
+        var persisted = await store.GetByIdAsync(workspace, seeded.Id, CancellationToken.None);
+        persisted!.Metadata!["trusted"].Should().Be("b");
+    }
+
+    [Fact]
     public async Task Removed_keys_and_titles_are_carried_forward()
     {
         var turnCopy = await SeedAsync(new Dictionary<string, string> { ["model"] = "big" });

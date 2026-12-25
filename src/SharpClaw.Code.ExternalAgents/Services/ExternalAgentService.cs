@@ -23,7 +23,8 @@ public sealed class ExternalAgentService(
     ISessionStore sessionStore,
     IRuntimeEventPublisher eventPublisher,
     IPathService pathService,
-    ISystemClock systemClock) : IExternalAgentService
+    ISystemClock systemClock,
+    ISessionUpdateCoordinator? sessionUpdateCoordinator = null) : IExternalAgentService
 {
     /// <inheritdoc />
     public Task<ExternalAgentCatalogReport> ListAsync(string workspaceRoot, CancellationToken cancellationToken)
@@ -121,7 +122,7 @@ public sealed class ExternalAgentService(
                     result.ExternalSessionId,
                     Truncate(result.OutputText)),
                 cancellationToken).ConfigureAwait(false);
-            await SaveSessionMetadataAsync(workspace, session, request.AdapterId, cancellationToken).ConfigureAwait(false);
+            await SaveSessionMetadataAsync(workspace, session.Id, request.AdapterId, cancellationToken).ConfigureAwait(false);
         }
         else
         {
@@ -185,13 +186,28 @@ public sealed class ExternalAgentService(
             RequiresApproval: true,
             IsDestructive: request.Mode == ExternalAgentMode.WorkspaceWrite);
 
-    private async Task SaveSessionMetadataAsync(string workspace, ConversationSession session, string adapterId, CancellationToken cancellationToken)
+    private async Task SaveSessionMetadataAsync(string workspace, string sessionId, string adapterId, CancellationToken cancellationToken)
     {
-        var metadata = session.Metadata is null
-            ? new Dictionary<string, string>(StringComparer.Ordinal)
-            : new Dictionary<string, string>(session.Metadata, StringComparer.Ordinal);
-        metadata[SharpClawWorkflowMetadataKeys.LastExternalAgentId] = adapterId;
-        await sessionStore.SaveAsync(workspace, session with { Metadata = metadata, UpdatedAtUtc = systemClock.UtcNow }, cancellationToken).ConfigureAwait(false);
+        if (sessionUpdateCoordinator is null)
+        {
+            await UpdateAsync(cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        await sessionUpdateCoordinator.RunAsync(workspace, sessionId, UpdateAsync, cancellationToken).ConfigureAwait(false);
+
+        async Task<bool> UpdateAsync(CancellationToken ct)
+        {
+            // Re-read: the agent may have run for minutes, and a turn or an edit may have changed the session meanwhile.
+            var session = await sessionStore.GetByIdAsync(workspace, sessionId, ct).ConfigureAwait(false)
+                ?? throw new InvalidOperationException($"Session '{sessionId}' was not found.");
+            var metadata = session.Metadata is null
+                ? new Dictionary<string, string>(StringComparer.Ordinal)
+                : new Dictionary<string, string>(session.Metadata, StringComparer.Ordinal);
+            metadata[SharpClawWorkflowMetadataKeys.LastExternalAgentId] = adapterId;
+            await sessionStore.SaveAsync(workspace, session with { Metadata = metadata, UpdatedAtUtc = systemClock.UtcNow }, ct).ConfigureAwait(false);
+            return true;
+        }
     }
 
     private async Task PublishFailedAsync(string workspace, string sessionId, string adapterId, ExternalAgentRunResult result, CancellationToken cancellationToken)

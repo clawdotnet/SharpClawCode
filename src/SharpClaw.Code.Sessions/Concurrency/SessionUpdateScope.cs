@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using SharpClaw.Code.Infrastructure.Abstractions;
@@ -18,8 +20,8 @@ namespace SharpClaw.Code.Sessions.Concurrency;
 /// Out-of-turn writers run inside <see cref="RunAsync{T}"/>, which holds a short per-session snapshot lock and
 /// records each metadata key (and the title) they change in a per-session overlay as
 /// <c>{ start value, latest value }</c>. Every other save goes through <see cref="ConcurrencySafeSessionStore"/>, which takes
-/// the same lock and, for each overlay key, replaces a value that still equals the start value (a stale copy)
-/// with the latest value, while keeping values the saver changed deliberately. The turn resets the overlay when it
+/// the same lock and, for each overlay key, replaces a value that still equals the start value or any value a later
+/// edit superseded (a stale copy) with the latest value, while keeping values the saver changed deliberately. The turn resets the overlay when it
 /// starts and ends.
 /// </para>
 /// <para>
@@ -190,7 +192,29 @@ public static class SessionUpdateScope
 /// </summary>
 /// <param name="Start">Value before the first concurrent edit.</param>
 /// <param name="Value">Latest intended value.</param>
-public sealed record SessionOverlayEntry(string? Start, string? Value);
+/// <param name="Superseded">Fingerprints of the values between the two: a copy read between two edits is stale too.</param>
+public sealed record SessionOverlayEntry(string? Start, string? Value, IReadOnlyList<string>? Superseded = null)
+{
+    /// <summary>Records <paramref name="next"/> as the latest value and the current one as superseded.</summary>
+    internal SessionOverlayEntry Advance(string? next)
+    {
+        var superseded = (Superseded ?? [])
+            .Append(Fingerprint(Value))
+            .Where(item => item != Fingerprint(next))
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+        return new SessionOverlayEntry(Start, next, superseded);
+    }
+
+    /// <summary>Whether <paramref name="value"/> was read before the latest edit.</summary>
+    internal bool IsStale(string? value)
+        => !string.Equals(value, Value, StringComparison.Ordinal)
+            && (string.Equals(value, Start, StringComparison.Ordinal) || Superseded?.Contains(Fingerprint(value)) == true);
+
+    // Values can be whole todo lists, so only their hashes are kept.
+    private static string Fingerprint(string? value)
+        => value is null ? "absent" : Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
+}
 
 /// <summary>The stored overlay: settled entries, plus the changes of a save that may not have reached the snapshot.</summary>
 /// <param name="Entries">Entries whose values are known to have been saved.</param>

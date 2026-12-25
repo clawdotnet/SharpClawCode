@@ -130,11 +130,16 @@ internal static class AnthropicSdkStreamAdapter
                 }
                 else if (ev.TryPickStop(out _))
                 {
-                    if (stopReason is "max_tokens" or "refusal")
+                    if (stopReason is "max_tokens" or "refusal" or "model_context_window_exceeded")
                     {
                         // Retrying cannot help and failing would lose the text already produced, so finish with a visible note.
                         yield return ProviderStreamEventFactory.Delta(requestId, clock, ProviderStreamEventFactory.DescribeEarlyStop(
-                            stopReason == "max_tokens" ? "the output token limit was reached" : "the model declined to continue",
+                            stopReason switch
+                            {
+                                "max_tokens" => "the output token limit was reached",
+                                "model_context_window_exceeded" => "the model's context window is full",
+                                _ => "the model declined to continue",
+                            },
                             tools.Count + (pendingToolUseId is null ? 0 : 1)));
                         yield return ProviderStreamEventFactory.Completed(requestId, clock, BuildUsage());
                         yield break;

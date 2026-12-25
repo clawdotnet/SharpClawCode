@@ -85,7 +85,7 @@ public sealed class ConcurrencySafeSessionStore(
             var current = key == SessionUpdateScope.TitleKey
                 ? title
                 : metadata.TryGetValue(key, out var value) ? value : null;
-            if (string.Equals(current, entry.Start, StringComparison.Ordinal))
+            if (entry.IsStale(current))
             {
                 // The saver holds a copy from before the concurrent edit: carry the edit forward.
                 if (key == SessionUpdateScope.TitleKey)
@@ -104,7 +104,7 @@ public sealed class ConcurrencySafeSessionStore(
             else if (!string.Equals(current, entry.Value, StringComparison.Ordinal))
             {
                 // The saver changed this key deliberately after reading the edit: it becomes the latest value.
-                changes[key] = entry with { Value = current };
+                changes[key] = entry.Advance(current);
             }
         }
 
@@ -153,7 +153,7 @@ public sealed class ConcurrencySafeSessionStore(
             if (stored is not null
                 && string.Equals(SessionUpdateScope.ReadValue(stored, key), change.Value, StringComparison.Ordinal))
             {
-                entries[key] = entries.TryGetValue(key, out var existing) ? existing with { Value = change.Value } : change;
+                entries[key] = entries.TryGetValue(key, out var existing) ? existing.Advance(change.Value) : change;
             }
         }
 

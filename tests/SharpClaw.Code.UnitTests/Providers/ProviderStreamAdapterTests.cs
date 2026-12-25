@@ -78,6 +78,24 @@ public sealed class ProviderStreamAdapterTests
     }
 
     [Fact]
+    public async Task Anthropic_full_context_window_keeps_the_text_already_produced()
+    {
+        static async IAsyncEnumerable<RawMessageStreamEvent> Stream()
+        {
+            await Task.Yield();
+            yield return JsonSerializer.Deserialize<RawMessageStreamEvent>("""{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}""")!;
+            yield return JsonSerializer.Deserialize<RawMessageStreamEvent>("""{"type":"message_delta","delta":{"stop_reason":"model_context_window_exceeded","stop_sequence":null},"usage":{"output_tokens":3}}""")!;
+            yield return new RawMessageStreamEvent(new RawMessageStopEvent(), default);
+        }
+
+        var events = new List<ProviderEvent>();
+        await foreach (var item in AnthropicSdkStreamAdapter.AdaptAsync(Stream(), "req", new FixedSystemClock(), CancellationToken.None)) events.Add(item);
+
+        string.Concat(events.Select(item => item.Content)).Should().StartWith("partial").And.Contain("context window is full");
+        events[^1].Kind.Should().Be("completed");
+    }
+
+    [Fact]
     public async Task OpenAi_meai_adapter_emits_text_deltas_then_completed()
     {
         var clock = new FixedSystemClock();

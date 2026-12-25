@@ -55,7 +55,7 @@ public sealed class NdjsonEventStore(IFileSystem fileSystem, IRuntimeStoragePath
                     events.Add(runtimeEvent);
                 }
             }
-            catch (JsonException ex)
+            catch (Exception ex) when (ex is JsonException or NotSupportedException) // NotSupported: torn before the type discriminator
             {
                 (logger ?? NullLogger<NdjsonEventStore>.Instance).LogWarning(ex, "Skipping malformed NDJSON event line in session {SessionId}.", sessionId);
             }

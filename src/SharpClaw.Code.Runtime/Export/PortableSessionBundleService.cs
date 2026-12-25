@@ -49,7 +49,7 @@ public sealed class PortableSessionBundleService(
                 var portableLog = Path.Combine(payload, "events.ndjson");
                 if (!UsesSqlite && File.Exists(sourceLog))
                 {
-                    // Keep even version-specific event fields intact. Reject incomplete logs before publishing the zip.
+                    // Keep even version-specific event fields intact, and reject logs without usable history before publishing the zip.
                     if ((File.GetAttributes(sourceLog) & FileAttributes.ReparsePoint) != 0)
                         throw new InvalidDataException("Session bundles cannot include linked event logs.");
                     await fileSystem.CopyFileAsync(sourceLog, portableLog, cancellationToken).ConfigureAwait(false);
@@ -156,7 +156,18 @@ public sealed class PortableSessionBundleService(
         await foreach (var line in File.ReadLinesAsync(path, token).ConfigureAwait(false))
         {
             if (string.IsNullOrWhiteSpace(line)) continue;
-            var item = JsonSerializer.Deserialize(line, ProtocolJsonContext.Default.RuntimeEvent);
+            RuntimeEvent? item;
+            try
+            {
+                item = JsonSerializer.Deserialize(line, ProtocolJsonContext.Default.RuntimeEvent);
+            }
+            catch (Exception exception) when (exception is JsonException or NotSupportedException)
+            {
+                // A crash mid-append leaves a torn line in the log for good. The event store skips it, so it must not
+                // make the session impossible to export or import.
+                continue;
+            }
+
             if (item is null || item.SessionId != session.Id) throw new InvalidDataException("Invalid event in session bundle.");
             count++;
             events?.Add(item);

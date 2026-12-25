@@ -96,8 +96,7 @@ public sealed class TodoService(
         string sessionId,
         string ownerAgentId,
         IReadOnlyList<ManagedTodoSeed> desiredTodos,
-        CancellationToken cancellationToken,
-        bool assumeSessionLockHeld = false)
+        CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
         ArgumentException.ThrowIfNullOrWhiteSpace(ownerAgentId);
@@ -107,19 +106,9 @@ public sealed class TodoService(
         var normalizedOwnerAgentId = ownerAgentId.Trim();
         var mapMetadataKey = SharpClawWorkflowMetadataKeys.GetManagedSessionTodoMapKey(normalizedOwnerAgentId);
 
-        if (assumeSessionLockHeld)
-        {
-            return await SyncManagedSessionTodosCoreAsync(
-                normalizedWorkspaceRoot,
-                sessionId,
-                normalizedOwnerAgentId,
-                mapMetadataKey,
-                desiredTodos,
-                cancellationToken).ConfigureAwait(false);
-        }
-
         // Out-of-turn edits use the short session snapshot scope instead of the turn lock, so they neither block
-        // for the whole duration of a running turn nor get overwritten by it.
+        // for the whole duration of a running turn nor get overwritten by it. A plan-mode turn needs the scope too:
+        // its turn lock does not exclude those edits.
         return await SessionUpdateScope.RunAsync(
             fileSystem,
             storagePathResolver,

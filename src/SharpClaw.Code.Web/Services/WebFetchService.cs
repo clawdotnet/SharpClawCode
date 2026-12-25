@@ -26,6 +26,13 @@ public sealed partial class WebFetchService(HttpClient httpClient, IOptions<WebF
             throw new ArgumentException($"Only absolute http(s) URLs can be fetched: '{url}'.", nameof(url));
         }
 
+        return await ResilientHttpGet
+            .WithinTimeoutAsync(httpClient, ct => FetchCoreAsync(url, uri, ct), cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    private async Task<WebFetchDocument> FetchCoreAsync(string url, Uri uri, CancellationToken cancellationToken)
+    {
         using var response = await FetchPublicAsync(uri, cancellationToken).ConfigureAwait(false);
         var contentType = response.Content.Headers.ContentType?.MediaType;
         var body = await ReadBoundedBodyAsync(response.Content, fetchOptions.MaxResponseBytes, cancellationToken).ConfigureAwait(false);

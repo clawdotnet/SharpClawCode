@@ -147,6 +147,19 @@ public sealed class LocalFileSystem : IFileSystem
             return;
         }
 
+        if (existing.Exists && !OperatingSystem.IsWindows())
+        {
+            // A rename needs no write permission on the target, so check it here: a read-only file must stay unchanged.
+            try
+            {
+                using var probe = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+            }
+            catch (FileNotFoundException)
+            {
+                // Deleted since the check above; the rename recreates it.
+            }
+        }
+
         // Short, independent sibling name: appending to the target name could exceed the 255-char component limit.
         var directory = Path.GetDirectoryName(Path.GetFullPath(path)) ?? ".";
         var tempPath = Path.Combine(directory, $".sc-{Guid.NewGuid():N}.tmp");
