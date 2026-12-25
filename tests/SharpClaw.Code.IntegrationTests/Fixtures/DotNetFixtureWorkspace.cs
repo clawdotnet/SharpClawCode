@@ -1,3 +1,4 @@
+using System.Xml.Linq;
 using SharpClaw.Code.Infrastructure.Models;
 using SharpClaw.Code.Infrastructure.Services;
 using SharpClaw.Code.Memory.Abstractions;
@@ -22,9 +23,28 @@ internal sealed class DotNetFixtureWorkspace : IDisposable
             Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
             File.Copy(path, destination);
         }
+        UseCentralPackageVersions(Path.Combine(Root, "Fixture.Tests", "Fixture.Tests.csproj"));
         var fileSystem = new LocalFileSystem();
         var pathService = new PathService();
         Service = new DotNetWorkspaceSemanticService(fileSystem, pathService, new DotNetWorkspaceTargetResolver(fileSystem, pathService));
+    }
+
+    /// <summary>
+    /// The fixture restores from an empty feed, so it can only use package versions this repository already restored.
+    /// Taking them from the central list keeps package updates from breaking it.
+    /// </summary>
+    private static void UseCentralPackageVersions(string projectPath)
+    {
+        var versions = XDocument.Load(Path.Combine(AppContext.BaseDirectory, "CentralPackageVersions.xml"))
+            .Descendants("PackageVersion")
+            .ToDictionary(element => element.Attribute("Include")!.Value, element => element.Attribute("Version")!.Value, StringComparer.OrdinalIgnoreCase);
+        var project = XDocument.Load(projectPath);
+        foreach (var reference in project.Descendants("PackageReference"))
+        {
+            reference.SetAttributeValue("Version", versions[reference.Attribute("Include")!.Value]);
+        }
+
+        project.Save(projectPath);
     }
 
     internal static async Task<DotNetFixtureWorkspace> CreateAsync(bool includeTests = false)
