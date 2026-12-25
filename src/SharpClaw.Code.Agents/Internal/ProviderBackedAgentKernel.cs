@@ -63,6 +63,8 @@ public sealed class ProviderBackedAgentKernel(
 
         requestedModel = resolvedRequest.Model;
         var resolvedProviderName = resolvedRequest.ProviderName;
+        // Every provider request sent in this run, with the events it streamed, so a failed turn can still log them.
+        var invocationAttempts = new List<ProviderInvocationRecord>();
 
         try
         {
@@ -280,6 +282,7 @@ public sealed class ProviderBackedAgentKernel(
                     {
                         providerScope.SetError(exception.Message);
                         lastStreamFailure = exception;
+                        if (providerStarted) invocationAttempts.Add(new ProviderInvocationRecord(providerRequest, candidateEvents.ToArray()));
                         if (providerStarted && !contextRecoveryAttempted && contextManager is not null && ProviderStreamFailureClassifier.IsContextOverflow(exception))
                         {
                             contextRecoveryAttempted = true;
@@ -305,6 +308,7 @@ public sealed class ProviderBackedAgentKernel(
                         continue;
                     }
 
+                    invocationAttempts.Add(new ProviderInvocationRecord(providerRequest, candidateEvents.ToArray()));
                     allProviderEvents.AddRange(candidateEvents);
                     iterationTextSegments.AddRange(candidateTextSegments);
                     toolUseEvents.AddRange(candidateToolUseEvents);
@@ -472,6 +476,10 @@ public sealed class ProviderBackedAgentKernel(
                 request.Context.TurnId);
             throw;
         }
+        catch (ProviderExecutionException exception) when (exception.Invocations is null && invocationAttempts.Count > 0)
+        {
+            throw exception.WithInvocations(invocationAttempts.ToArray());
+        }
         catch (ProviderExecutionException)
         {
             throw;
@@ -483,7 +491,8 @@ public sealed class ProviderBackedAgentKernel(
                 requestedModel,
                 ProviderFailureKind.StreamFailed,
                 $"Provider '{resolvedProviderName}' failed during execution.",
-                exception);
+                exception,
+                invocationAttempts.Count > 0 ? invocationAttempts.ToArray() : null);
         }
     }
 

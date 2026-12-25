@@ -156,7 +156,8 @@ public sealed class RuntimeEventPublisher : IRuntimeEventPublisher
         {
             try
             {
-                await sink.PublishAsync(envelope, cancellationToken).ConfigureAwait(false);
+                // WaitAsync bounds the wait even for a sink that ignores its token; an abandoned sink task runs on.
+                await sink.PublishAsync(envelope, cancellationToken).WaitAsync(cancellationToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {

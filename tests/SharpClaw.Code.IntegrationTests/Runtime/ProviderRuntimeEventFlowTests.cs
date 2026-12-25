@@ -10,6 +10,7 @@ using SharpClaw.Code.Providers.Models;
 using SharpClaw.Code.Runtime;
 using SharpClaw.Code.Runtime.Abstractions;
 using SharpClaw.Code.Sessions.Abstractions;
+using SharpClaw.Code.Telemetry.Abstractions;
 
 namespace SharpClaw.Code.IntegrationTests.Runtime;
 
@@ -128,6 +129,11 @@ public sealed class ProviderRuntimeEventFlowTests
         var latestSession = await sessionStore.GetLatestAsync(workspacePath, CancellationToken.None);
         latestSession.Should().NotBeNull();
         latestSession!.State.Should().Be(SessionLifecycleState.Failed);
+
+        // The stream threw without a terminal event; the logged start still gets a "failed" completion.
+        var events = await serviceProvider.GetRequiredService<IEventStore>().ReadAllAsync(workspacePath, latestSession.Id, CancellationToken.None);
+        events.Should().ContainSingle(runtimeEvent => runtimeEvent is ProviderStartedEvent);
+        events.OfType<ProviderCompletedEvent>().Should().ContainSingle(completed => completed.Kind == "failed");
     }
 
     /// <summary>
@@ -205,6 +211,50 @@ public sealed class ProviderRuntimeEventFlowTests
 
         var latestSession = await sessionStore.GetLatestAsync(workspacePath, CancellationToken.None);
         latestSession.Should().NotBeNull();
+        latestSession!.State.Should().Be(SessionLifecycleState.Failed);
+
+        // The request and the text streamed before the failure stay in the session log.
+        var events = await serviceProvider.GetRequiredService<IEventStore>().ReadAllAsync(workspacePath, latestSession.Id, CancellationToken.None);
+        events.Should().ContainSingle(runtimeEvent => runtimeEvent is ProviderStartedEvent);
+        events.OfType<ProviderDeltaEvent>().Select(delta => delta.Content).Should().ContainSingle().Which.Should().Be("partial");
+        events.OfType<ProviderCompletedEvent>().Should().ContainSingle(completed => completed.Kind == "failed");
+    }
+
+    /// <summary>
+    /// Ensures a sink that never finishes cannot hold up a failed turn while its provider events are logged.
+    /// </summary>
+    [Fact]
+    public async Task RunPrompt_should_save_the_provider_failure_when_a_sink_hangs_on_its_events()
+    {
+        var workspacePath = CreateTemporaryWorkspace();
+        using var serviceProvider = CreateRuntimeServices(services =>
+        {
+            services.AddSingleton<IProviderRequestPreflight, PassthroughPreflight>();
+            services.AddSingleton<IAuthFlowService, AlwaysAuthenticatedAuthFlowService>();
+            services.AddSingleton<IModelProviderResolver, AuthFailedEventModelProviderResolver>();
+            services.AddSingleton<IRuntimeEventSink, HangingProviderEventSink>();
+        });
+        var runtime = serviceProvider.GetRequiredService<IConversationRuntime>();
+        var sessionStore = serviceProvider.GetRequiredService<ISessionStore>();
+
+        var act = async () => await runtime.RunPromptAsync(
+            new RunPromptRequest(
+                Prompt: "provider fails while a sink hangs",
+                SessionId: null,
+                WorkingDirectory: workspacePath,
+                PermissionMode: PermissionMode.WorkspaceWrite,
+                OutputFormat: OutputFormat.Text,
+                Metadata: new Dictionary<string, string>
+                {
+                    ["provider"] = "stub-provider",
+                    ["model"] = "stub-model"
+                }),
+            CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(60));
+
+        var exception = await act.Should().ThrowAsync<ProviderExecutionException>();
+        exception.Which.Kind.Should().Be(ProviderFailureKind.AuthenticationUnavailable);
+
+        var latestSession = await sessionStore.GetLatestAsync(workspacePath, CancellationToken.None);
         latestSession!.State.Should().Be(SessionLifecycleState.Failed);
     }
 
@@ -446,6 +496,12 @@ public sealed class ProviderRuntimeEventFlowTests
 
         public Task<ProviderStreamHandle> StartStreamAsync(ProviderRequest request, CancellationToken cancellationToken)
             => throw new InvalidOperationException("The provider stream should not start when auth is expired.");
+    }
+
+    private sealed class HangingProviderEventSink : IRuntimeEventSink
+    {
+        public Task PublishAsync(RuntimeEventEnvelope envelope, CancellationToken cancellationToken)
+            => envelope.Event is ProviderStartedEvent ? Task.Delay(Timeout.Infinite, cancellationToken) : Task.CompletedTask;
     }
 
     private sealed class AuthFailedEventModelProvider : IModelProvider
