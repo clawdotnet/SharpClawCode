@@ -20,7 +20,12 @@ internal static class OpenAiMeaiStreamAdapter
         ISystemClock clock,
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
-        var completed = false;
+        // MEAI keeps FinishReason set on every update after the finish chunk, and delivers UsageContent and the
+        // aggregated FunctionCallContent in later updates, so the whole stream must be consumed before completing.
+        // Tool calls are held back until then: a truncated or filtered response must not execute partial calls.
+        UsageSnapshot? usage = null;
+        string? finishReason = null;
+        var toolCalls = new List<ProviderEvent>();
         IAsyncEnumerator<ChatResponseUpdate>? enumerator = null;
         try
         {
@@ -68,25 +73,20 @@ internal static class OpenAiMeaiStreamAdapter
                     {
                         if (content is FunctionCallContent functionCall)
                         {
-                            var argsJson = functionCall.Arguments is not null
+                            var argsJson = functionCall.Arguments is { Count: > 0 }
                                 ? System.Text.Json.JsonSerializer.Serialize(functionCall.Arguments)
                                 : "{}";
-                            yield return ProviderStreamEventFactory.ToolUse(
+                            toolCalls.Add(ProviderStreamEventFactory.ToolUse(
                                 requestId, clock,
                                 functionCall.CallId ?? $"call-{Guid.NewGuid():N}",
                                 functionCall.Name ?? "unknown",
-                                argsJson);
+                                argsJson));
                         }
                     }
                 }
 
-                if (update.FinishReason is { } finish && !string.IsNullOrEmpty(finish.Value))
-                {
-                    var usage = ProviderStreamEventFactory.TryUsageFromUpdate(update);
-                    yield return ProviderStreamEventFactory.Completed(requestId, clock, usage);
-                    completed = true;
-                    yield break;
-                }
+                usage = ProviderStreamEventFactory.TryUsageFromUpdate(update) ?? usage;
+                finishReason = update.FinishReason?.Value ?? finishReason;
             }
         }
         finally
@@ -97,9 +97,21 @@ internal static class OpenAiMeaiStreamAdapter
             }
         }
 
-        if (!completed)
+        if (finishReason is "length" or "content_filter")
         {
-            yield return ProviderStreamEventFactory.Completed(requestId, clock, null);
+            // Retrying cannot help and failing would lose the text already produced, so finish with a visible note.
+            yield return ProviderStreamEventFactory.Delta(requestId, clock, ProviderStreamEventFactory.DescribeEarlyStop(
+                finishReason == "length" ? "the output token limit was reached" : "the provider's content filter stopped it",
+                toolCalls.Count));
         }
+        else
+        {
+            foreach (var toolCall in toolCalls)
+            {
+                yield return toolCall;
+            }
+        }
+
+        yield return ProviderStreamEventFactory.Completed(requestId, clock, usage);
     }
 }

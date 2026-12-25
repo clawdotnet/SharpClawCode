@@ -95,7 +95,11 @@ public sealed record ScheduledPromptDefinition(
     bool Enabled,
     DateTimeOffset? LastRunUtc,
     DateTimeOffset? NextRunUtc,
-    ScheduledPromptLastOutcome? LastOutcome);
+    ScheduledPromptLastOutcome? LastOutcome)
+{
+    /// <summary>Identifies the invocation allowed to record an outcome for this definition.</summary>
+    public string? RunClaimId { get; init; }
+}
 
 /// <summary>
 /// Summarizes one schedule execution attempt.

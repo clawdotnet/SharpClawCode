@@ -35,28 +35,37 @@ public sealed class WorkspaceIndexService(
     public async Task<WorkspaceIndexRefreshResult> RefreshAsync(string workspaceRoot, CancellationToken cancellationToken)
     {
         var normalizedRoot = pathService.GetFullPath(workspaceRoot);
-        var files = EnumerateCandidateFiles(normalizedRoot).ToArray();
+        var canonicalRoot = pathService.GetCanonicalFullPath(normalizedRoot);
+        var indexedFileCount = 0;
         var chunks = new List<IndexedWorkspaceChunk>();
         var symbols = new List<IndexedWorkspaceSymbol>();
         var edges = new List<IndexedWorkspaceProjectEdge>();
         var skipped = new List<string>();
 
-        foreach (var filePath in files)
+        foreach (var filePath in EnumerateCandidateFiles(canonicalRoot, cancellationToken))
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (!IsTextCandidate(filePath))
             {
-                skipped.Add(Relativize(normalizedRoot, filePath));
+                skipped.Add(Relativize(canonicalRoot, filePath));
                 continue;
             }
 
-            var content = await fileSystem.ReadAllTextIfExistsAsync(filePath, cancellationToken).ConfigureAwait(false);
+            var content = await ReadWorkspaceFileAsync(canonicalRoot, canonicalRoot, filePath, cancellationToken).ConfigureAwait(false);
+            if (content is null)
+            {
+                // The file vanished, or a symlink was swapped in after enumeration: never index what it points at.
+                skipped.Add(Relativize(canonicalRoot, filePath));
+                continue;
+            }
+
             if (string.IsNullOrWhiteSpace(content))
             {
                 continue;
             }
 
-            var relativePath = Relativize(normalizedRoot, filePath);
+            indexedFileCount++;
+            var relativePath = Relativize(canonicalRoot, filePath);
             var language = DetectLanguage(filePath);
             chunks.AddRange(CreateChunks(relativePath, content, language));
 
@@ -80,7 +89,7 @@ public sealed class WorkspaceIndexService(
         return new WorkspaceIndexRefreshResult(
             WorkspaceRoot: normalizedRoot,
             RefreshedAtUtc: refreshedAt,
-            IndexedFileCount: files.Length - skipped.Count,
+            IndexedFileCount: indexedFileCount,
             ChunkCount: chunks.Count,
             SymbolCount: symbols.Count,
             ProjectEdgeCount: edges.Count,
@@ -91,19 +100,22 @@ public sealed class WorkspaceIndexService(
     public Task<WorkspaceIndexStatus> GetStatusAsync(string workspaceRoot, CancellationToken cancellationToken)
         => knowledgeStore.GetWorkspaceIndexStatusAsync(workspaceRoot, cancellationToken);
 
-    private IEnumerable<string> EnumerateCandidateFiles(string root)
+    private IEnumerable<string> EnumerateCandidateFiles(string root, CancellationToken cancellationToken)
     {
         var pending = new Stack<string>();
         pending.Push(root);
 
         while (pending.Count > 0)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var current = pending.Pop();
+            if (!IsDirectPath(current)) continue;
             foreach (var directory in fileSystem.EnumerateDirectories(current))
             {
                 var name = Path.GetFileName(directory);
                 if (IgnoredDirectories.Contains(name))
                 {
+                    // Symlinked directories (which may loop or escape the workspace) are rejected by IsDirectPath above.
                     continue;
                 }
 
@@ -112,8 +124,125 @@ public sealed class WorkspaceIndexService(
 
             foreach (var file in fileSystem.EnumerateFiles(current, "*"))
             {
-                yield return file;
+                if (IsDirectPath(file)) yield return file;
             }
+        }
+    }
+
+    private bool IsDirectPath(string path)
+    {
+        try
+        {
+            return (File.GetAttributes(path) & FileAttributes.ReparsePoint) == 0 &&
+                string.Equals(path, pathService.GetCanonicalFullPath(path),
+                    OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return false; // The entry was removed during enumeration or cannot be read.
+        }
+    }
+
+    /// <summary>
+    /// Reads a workspace file only if the file that was actually opened is still the regular file inside
+    /// the workspace that enumeration found. Enumeration skips symlinks, but a link can be swapped in for the
+    /// file, or for one of its directories, between that check and the open; reading through it would copy
+    /// content from outside the workspace into the index.
+    /// </summary>
+    /// <param name="root">The workspace root that <paramref name="filePath"/> was enumerated under.</param>
+    /// <param name="canonicalRoot">
+    /// The root with every symlink resolved, for comparison with the path the kernel reports for the open file, or
+    /// <see langword="null"/> to check each path component instead.
+    /// </param>
+    /// <param name="filePath">The enumerated file.</param>
+    /// <param name="cancellationToken">Cancels the read.</param>
+    /// <returns>The file text, or <see langword="null"/> when the file is gone or no longer safe to read.</returns>
+    internal static async Task<string?> ReadWorkspaceFileAsync(
+        string root,
+        string? canonicalRoot,
+        string filePath,
+        CancellationToken cancellationToken)
+    {
+        FileStream stream;
+        try
+        {
+            // FileShare.Read without Delete: on Windows the file cannot be renamed or replaced, and none of its
+            // parent directories renamed, while this handle is open, so the checks below cannot go stale there.
+            stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 4096, FileOptions.Asynchronous);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+
+        await using (stream.ConfigureAwait(false))
+        {
+            if (!OpenedFileIsInsideWorkspace(stream, root, canonicalRoot, filePath))
+            {
+                return null;
+            }
+
+            using var reader = new StreamReader(stream, detectEncodingFromByteOrderMarks: true);
+            try
+            {
+                return await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (IOException)
+            {
+                return null;
+            }
+        }
+    }
+
+    private static bool OpenedFileIsInsideWorkspace(FileStream stream, string root, string? canonicalRoot, string filePath)
+    {
+        if (OperatingSystem.IsLinux() && canonicalRoot is not null)
+        {
+            // Ask the kernel where the open descriptor really points; this cannot be raced.
+            string? openedPath = null;
+            try
+            {
+                var descriptor = stream.SafeFileHandle.DangerousGetHandle().ToInt64();
+                openedPath = new FileInfo($"/proc/self/fd/{descriptor}").LinkTarget;
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+            }
+
+            if (openedPath is not null)
+            {
+                var expected = Path.Combine(canonicalRoot, Path.GetRelativePath(root, filePath));
+                return string.Equals(openedPath, expected, StringComparison.Ordinal);
+            }
+        }
+
+        // Elsewhere, check that no component between the root and the file is a link now that the file is open.
+        // This is exact on Windows (see the share mode above); on other Unix systems it narrows the window to
+        // the time between the open and this check.
+        var current = root;
+        foreach (var segment in Path.GetRelativePath(root, filePath).Split(
+                     [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar],
+                     StringSplitOptions.RemoveEmptyEntries))
+        {
+            current = Path.Combine(current, segment);
+            if (IsReparsePoint(current))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool IsReparsePoint(string path)
+    {
+        try
+        {
+            return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return true; // Moved or unreadable since the open: treat it as unsafe.
         }
     }
 

@@ -63,6 +63,7 @@ public sealed class ToolUseStreamAdapterTests
                 default);
 
             yield return new RawMessageStreamEvent(new RawContentBlockStopEvent { Index = 0 }, default);
+            yield return System.Text.Json.JsonSerializer.Deserialize<RawMessageStreamEvent>("""{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":2}}""")!;
             yield return new RawMessageStreamEvent(new RawMessageStopEvent(), default);
         }
 
@@ -120,6 +121,7 @@ public sealed class ToolUseStreamAdapterTests
                 default);
 
             yield return new RawMessageStreamEvent(new RawContentBlockStopEvent { Index = 1 }, default);
+            yield return System.Text.Json.JsonSerializer.Deserialize<RawMessageStreamEvent>("""{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":2}}""")!;
             yield return new RawMessageStreamEvent(new RawMessageStopEvent(), default);
         }
 
@@ -294,8 +296,9 @@ public sealed class ToolUseStreamAdapterTests
 
         var result = OpenAiMessageBuilder.BuildMessages(messages);
 
+        // OpenAI-compatible APIs require tool results in tool-role messages; MEAI drops them from user messages.
         result.Should().HaveCount(1);
-        result[0].Role.Should().Be(Microsoft.Extensions.AI.ChatRole.User);
+        result[0].Role.Should().Be(Microsoft.Extensions.AI.ChatRole.Tool);
         result[0].Contents.Should().HaveCount(1);
 
         var resultItem = result[0].Contents[0];

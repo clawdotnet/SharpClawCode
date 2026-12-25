@@ -1,9 +1,10 @@
 using System.Net.Http.Headers;
-using System.Net.Sockets;
+using System.Net;
 using System.Text;
 using System.Text.Json;
 using FluentAssertions;
 using Microsoft.Extensions.DependencyInjection;
+using SharpClaw.Code.IntegrationTests.Support;
 using SharpClaw.Code.MockProvider;
 using SharpClaw.Code.Protocol.Commands;
 using SharpClaw.Code.Protocol.Enums;
@@ -25,6 +26,7 @@ public sealed class WorkspaceHttpServerAdminTests
     [Fact]
     public async Task Admin_endpoints_should_expose_provider_session_usage_package_and_event_data()
     {
+        Environment.SetEnvironmentVariable("SHARPCLAW_SERVER_TOKEN", "integration-test-server-token-32-characters");
         var workspaceRoot = CreateTemporaryWorkspace();
         await File.WriteAllTextAsync(Path.Combine(workspaceRoot, "README.md"), "Workspace admin search content.");
 
@@ -34,18 +36,8 @@ public sealed class WorkspaceHttpServerAdminTests
         using var serviceProvider = services.BuildServiceProvider();
 
         var server = serviceProvider.GetRequiredService<IWorkspaceHttpServer>();
-        var port = FindFreePort();
         using var serverCts = new CancellationTokenSource();
-        var serverTask = server.RunAsync(
-            workspaceRoot,
-            "127.0.0.1",
-            port,
-            new SharpClaw.Code.Runtime.Abstractions.RuntimeCommandContext(
-                WorkingDirectory: workspaceRoot,
-                Model: "default",
-                PermissionMode: PermissionMode.WorkspaceWrite,
-                OutputFormat: OutputFormat.Json),
-            serverCts.Token);
+        var (port, serverTask) = await StartServerAsync(server, workspaceRoot, serverCts.Token);
 
         try
         {
@@ -54,7 +46,24 @@ public sealed class WorkspaceHttpServerAdminTests
                 BaseAddress = new Uri($"http://127.0.0.1:{port}/"),
                 Timeout = TimeSpan.FromSeconds(10),
             };
-            await WaitForServerAsync(httpClient, CancellationToken.None);
+            httpClient.DefaultRequestHeaders.Add("X-SharpClaw-Server-Token", "integration-test-server-token-32-characters");
+
+            using (var unauthenticated = new HttpClient { BaseAddress = httpClient.BaseAddress })
+                (await unauthenticated.GetAsync("v1/status")).StatusCode.Should().Be(System.Net.HttpStatusCode.Unauthorized);
+            using (var browserRequest = new HttpRequestMessage(HttpMethod.Get, "v1/status"))
+            {
+                browserRequest.Headers.Add("Origin", "https://attacker.example");
+                (await httpClient.SendAsync(browserRequest)).StatusCode.Should().Be(System.Net.HttpStatusCode.Forbidden);
+            }
+            // HttpListener can answer the next request on the same connections with an empty body after it rejects an
+            // unknown Host, so this request gets its own client.
+            using (var reboundClient = new HttpClient { BaseAddress = httpClient.BaseAddress })
+            using (var rebound = new HttpRequestMessage(HttpMethod.Get, "v1/status"))
+            {
+                rebound.Headers.Host = "attacker.example";
+                rebound.Headers.Add("X-SharpClaw-Server-Token", "integration-test-server-token-32-characters");
+                ((int)(await reboundClient.SendAsync(rebound)).StatusCode).Should().BeGreaterThanOrEqualTo(400);
+            }
 
             var providersJson = await httpClient.GetStringAsync("v1/admin/providers");
             providersJson.Should().Contain("mock");
@@ -66,13 +75,14 @@ public sealed class WorkspaceHttpServerAdminTests
 
             using var createSessionResponse = await httpClient.PostAsync(
                 "v1/admin/sessions",
-                new StringContent("""{"permissionMode":"workspaceWrite","outputFormat":"json"}""", Encoding.UTF8, "application/json"),
+                new StringContent("""{"permissionMode":"dangerFullAccess","outputFormat":"json"}""", Encoding.UTF8, "application/json"),
                 CancellationToken.None);
             createSessionResponse.EnsureSuccessStatusCode();
             var createdSession = JsonSerializer.Deserialize(
                 await createSessionResponse.Content.ReadAsStringAsync(),
                 ProtocolJsonContext.Default.ConversationSession);
             createdSession.Should().NotBeNull();
+            createdSession!.PermissionMode.Should().Be(PermissionMode.WorkspaceWrite);
 
             using var forkSessionResponse = await httpClient.PostAsync(
                 $"v1/admin/sessions/{createdSession!.Id}/fork",
@@ -152,34 +162,182 @@ public sealed class WorkspaceHttpServerAdminTests
         }
     }
 
-    private static async Task WaitForServerAsync(HttpClient httpClient, CancellationToken cancellationToken)
+    /// <summary>
+    /// Ensures prompt JSON cannot raise the host's permission mode or leave a host-selected research mode.
+    /// </summary>
+    [Fact]
+    public async Task Prompt_requests_cannot_raise_host_permission_or_primary_mode()
     {
-        var attempts = 0;
-        while (attempts++ < 20)
+        Environment.SetEnvironmentVariable("SHARPCLAW_SERVER_TOKEN", "integration-test-server-token-32-characters");
+        var workspaceRoot = CreateTemporaryWorkspace();
+        var services = new ServiceCollection();
+        services.AddSharpClawRuntime();
+        services.AddDeterministicMockModelProvider();
+        using var serviceProvider = services.BuildServiceProvider();
+        var server = serviceProvider.GetRequiredService<IWorkspaceHttpServer>();
+        using var serverCts = new CancellationTokenSource();
+        var (port, serverTask) = await StartServerAsync(server, workspaceRoot, serverCts.Token, PermissionMode.ReadOnly, PrimaryMode.Research);
+
+        try
         {
-            try
-            {
-                using var response = await httpClient.GetAsync("v1/status", cancellationToken).ConfigureAwait(false);
-                if (response.IsSuccessStatusCode)
-                {
-                    return;
-                }
-            }
-            catch (HttpRequestException)
-            {
-            }
+            using var httpClient = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}/"), Timeout = TimeSpan.FromSeconds(10) };
+            httpClient.DefaultRequestHeaders.Add("X-SharpClaw-Server-Token", "integration-test-server-token-32-characters");
 
-            await Task.Delay(100, cancellationToken).ConfigureAwait(false);
+            using var promptResponse = await httpClient.PostAsync(
+                "v1/prompt",
+                new StringContent("""{"prompt":"escalate","model":"default","permissionMode":"dangerFullAccess","primaryMode":"build"}""", Encoding.UTF8, "application/json"),
+                CancellationToken.None);
+            promptResponse.EnsureSuccessStatusCode();
+            var result = JsonSerializer.Deserialize(await promptResponse.Content.ReadAsStringAsync(), ProtocolJsonContext.Default.TurnExecutionResult)!;
+
+            result.Session.PermissionMode.Should().Be(PermissionMode.ReadOnly);
+            result.Session.Metadata![SharpClawWorkflowMetadataKeys.PrimaryMode].Should().BeEquivalentTo(nameof(PrimaryMode.Research));
         }
-
-        throw new TimeoutException("Embedded workspace HTTP server did not become ready.");
+        finally
+        {
+            serverCts.Cancel();
+            await serverTask;
+        }
     }
 
-    private static int FindFreePort()
+    /// <summary>
+    /// Ensures browsers on other origins, rebinding hosts, non-JSON bodies, and escalation attempts are rejected.
+    /// </summary>
+    [Fact]
+    public async Task Server_should_reject_cross_origin_rebinding_and_permission_escalation()
     {
-        using var listener = new TcpListener(System.Net.IPAddress.Loopback, 0);
-        listener.Start();
-        return ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+        Environment.SetEnvironmentVariable("SHARPCLAW_SERVER_TOKEN", "integration-test-server-token-32-characters");
+        var workspaceRoot = CreateTemporaryWorkspace();
+        var services = new ServiceCollection();
+        services.AddSharpClawRuntime();
+        services.AddDeterministicMockModelProvider();
+        using var serviceProvider = services.BuildServiceProvider();
+
+        var server = serviceProvider.GetRequiredService<IWorkspaceHttpServer>();
+        using var serverCts = new CancellationTokenSource();
+        var (port, serverTask) = await StartServerAsync(server, workspaceRoot, serverCts.Token);
+
+        try
+        {
+            using var httpClient = new HttpClient
+            {
+                BaseAddress = new Uri($"http://127.0.0.1:{port}/"),
+                Timeout = TimeSpan.FromSeconds(10),
+            };
+            httpClient.DefaultRequestHeaders.Add("X-SharpClaw-Server-Token", "integration-test-server-token-32-characters");
+
+            using var crossOrigin = new HttpRequestMessage(HttpMethod.Post, "v1/prompt")
+            {
+                Content = new StringContent("""{"prompt":"hi"}""", Encoding.UTF8, "application/json"),
+            };
+            crossOrigin.Headers.Add("Origin", "https://evil.example");
+            using var crossOriginResponse = await httpClient.SendAsync(crossOrigin, CancellationToken.None);
+            crossOriginResponse.StatusCode.Should().Be(System.Net.HttpStatusCode.Forbidden);
+
+            using var textPlain = await httpClient.PostAsync(
+                "v1/prompt",
+                new StringContent("""{"prompt":"hi"}""", Encoding.UTF8, "text/plain"),
+                CancellationToken.None);
+            textPlain.StatusCode.Should().Be(System.Net.HttpStatusCode.UnsupportedMediaType);
+
+            using var malformed = await httpClient.PostAsync(
+                "v1/admin/sessions",
+                new StringContent("{not json", Encoding.UTF8, "application/json"),
+                CancellationToken.None);
+            malformed.StatusCode.Should().Be(System.Net.HttpStatusCode.BadRequest);
+
+            using var escalation = await httpClient.PostAsync(
+                "v1/admin/sessions",
+                new StringContent("""{"permissionMode":"dangerFullAccess","outputFormat":"json"}""", Encoding.UTF8, "application/json"),
+                CancellationToken.None);
+            escalation.EnsureSuccessStatusCode();
+            var session = JsonSerializer.Deserialize(
+                await escalation.Content.ReadAsStringAsync(),
+                ProtocolJsonContext.Default.ConversationSession);
+            session!.PermissionMode.Should().Be(PermissionMode.WorkspaceWrite, "HTTP callers cannot exceed the server's permission mode");
+
+            // Last: HttpListener closes the connection after rejecting an unknown Host.
+            using var rebinding = new HttpRequestMessage(HttpMethod.Get, "v1/status");
+            rebinding.Headers.Host = $"attacker.example:{port}";
+            using var rebindingResponse = await httpClient.SendAsync(rebinding, CancellationToken.None);
+            // Rejected either by HttpListener's prefix matching (404) or by the server's own host check (403).
+            rebindingResponse.StatusCode.Should().BeOneOf(System.Net.HttpStatusCode.Forbidden, System.Net.HttpStatusCode.NotFound);
+        }
+        finally
+        {
+            serverCts.Cancel();
+            await serverTask;
+        }
+    }
+
+    /// <summary>
+    /// Starts the server on a reserved port and waits until *this* server answers. If it fails to start (for
+    /// example the port was taken by another process), retries on a new port instead of letting the test talk to
+    /// whatever else is listening there.
+    /// </summary>
+    private static async Task<(int Port, Task ServerTask)> StartServerAsync(
+        IWorkspaceHttpServer server,
+        string workspaceRoot,
+        CancellationToken cancellationToken,
+        PermissionMode permissionMode = PermissionMode.WorkspaceWrite,
+        PrimaryMode? primaryMode = null)
+    {
+        Exception? lastFailure = null;
+        for (var attempt = 0; attempt < 5; attempt++)
+        {
+            var port = LoopbackPorts.Reserve();
+            var serverTask = server.RunAsync(
+                workspaceRoot,
+                "127.0.0.1",
+                port,
+                new SharpClaw.Code.Runtime.Abstractions.RuntimeCommandContext(
+                    WorkingDirectory: workspaceRoot,
+                    Model: "default",
+                    PermissionMode: permissionMode,
+                    OutputFormat: OutputFormat.Json,
+                    PrimaryMode: primaryMode),
+                cancellationToken);
+
+            using var probe = new HttpClient
+            {
+                BaseAddress = new Uri($"http://127.0.0.1:{port}/"),
+                Timeout = TimeSpan.FromMilliseconds(500),
+            };
+            probe.DefaultRequestHeaders.Add("X-SharpClaw-Server-Token", "integration-test-server-token-32-characters");
+            for (var poll = 0; poll < 50 && !serverTask.IsCompleted; poll++)
+            {
+                try
+                {
+                    using var response = await probe.GetAsync("v1/status", cancellationToken).ConfigureAwait(false);
+                    if (response.IsSuccessStatusCode && !serverTask.IsCompleted)
+                    {
+                        return (port, serverTask);
+                    }
+                }
+                catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException && !cancellationToken.IsCancellationRequested)
+                {
+                }
+
+                await Task.Delay(100, cancellationToken).ConfigureAwait(false);
+            }
+
+            if (!serverTask.IsCompleted)
+            {
+                throw new TimeoutException("Embedded workspace HTTP server did not become ready.");
+            }
+
+            try
+            {
+                await serverTask.ConfigureAwait(false);
+            }
+            catch (Exception exception) when (exception is HttpListenerException or InvalidOperationException)
+            {
+                // Bind failed (port in use); try another port.
+                lastFailure = exception;
+            }
+        }
+
+        throw new InvalidOperationException("The embedded workspace HTTP server could not bind to a free local port.", lastFailure);
     }
 
     private static string CreateTemporaryWorkspace()

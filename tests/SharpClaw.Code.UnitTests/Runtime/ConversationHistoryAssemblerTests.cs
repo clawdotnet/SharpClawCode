@@ -51,6 +51,16 @@ public sealed class ConversationHistoryAssemblerTests
     // ── Tests ────────────────────────────────────────────────────────────────
 
     [Fact]
+    public void Turn_without_a_text_reply_never_produces_a_blank_message()
+    {
+        // Providers reject empty text blocks, so a tool-only turn must not poison every later prompt in the session.
+        var result = ConversationHistoryAssembler.Assemble([MakeStarted("t1", "run it"), MakeCompleted("t1", "run it", "done", output: " ")]);
+
+        result.Select(message => message.Role).Should().Equal("user", "assistant");
+        result.SelectMany(message => message.Content).Should().OnlyContain(block => !string.IsNullOrWhiteSpace(block.Text));
+    }
+
+    [Fact]
     public void Returns_empty_for_no_events()
     {
         var result = ConversationHistoryAssembler.Assemble([]);

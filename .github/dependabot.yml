@@ -11,6 +11,9 @@ updates:
     directory: /extensions/vscode
     schedule:
       interval: weekly
+    ignore:
+      # Stays on the oldest VS Code that "engines.vscode" supports, so newer APIs fail to compile. Raise both together.
+      - dependency-name: "@types/vscode"
   - package-ecosystem: github-actions
     directory: /
     schedule:

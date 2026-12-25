@@ -20,6 +20,7 @@ internal sealed class ResilientProviderDecorator : IModelProvider
     private int _consecutiveFailures;
     private DateTimeOffset _circuitOpenedAt;
     private bool _circuitOpen;
+    private HalfOpenProbe? _halfOpenProbe;
 
     public ResilientProviderDecorator(IModelProvider inner, ProviderResilienceOptions options, ILogger logger)
     {
@@ -41,14 +42,17 @@ internal sealed class ResilientProviderDecorator : IModelProvider
     /// <inheritdoc />
     public Task<ProviderStreamHandle> StartStreamAsync(ProviderRequest request, CancellationToken cancellationToken)
     {
-        ThrowIfCircuitOpen(request);
-        return Task.FromResult(new ProviderStreamHandle(request, ExecuteWithResilienceAsync(request, cancellationToken)));
+        var probe = ThrowIfCircuitOpen(request);
+        return Task.FromResult(new ProviderStreamHandle(request, ExecuteWithResilienceAsync(request, probe, cancellationToken)));
     }
 
     private async IAsyncEnumerable<ProviderEvent> ExecuteWithResilienceAsync(
         ProviderRequest request,
+        HalfOpenProbe? probe,
         [EnumeratorCancellation] CancellationToken callerCancellationToken)
     {
+        // A probe the caller cancels or abandons proves nothing, so the next request must be allowed to probe.
+        using var probeRelease = probe is null ? null : new ProbeRelease(this, probe);
         Exception? lastException = null;
         var attemptsMade = 0;
 
@@ -60,6 +64,7 @@ internal sealed class ResilientProviderDecorator : IModelProvider
             using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(callerCancellationToken, timeoutCts.Token);
             var emittedEvent = false;
             Exception? attemptException = null;
+            ProviderEvent? failedEvent = null;
             IAsyncEnumerator<ProviderEvent>? enumerator = null;
 
             try
@@ -96,8 +101,18 @@ internal sealed class ResilientProviderDecorator : IModelProvider
                             break;
                         }
 
+                        var current = enumerator.Current;
+                        if (current.IsTerminal && string.Equals(current.Kind, "failed", StringComparison.OrdinalIgnoreCase))
+                        {
+                            // SDK adapters convert HTTP errors into a terminal failed event rather than throwing,
+                            // so a failed event is a failed attempt: it must count toward the circuit and be retried.
+                            failedEvent = current;
+                            attemptException = new ProviderStreamFailedEventException(current);
+                            break;
+                        }
+
                         emittedEvent = true;
-                        yield return enumerator.Current;
+                        yield return current;
                     }
                 }
                 finally
@@ -129,6 +144,15 @@ internal sealed class ResilientProviderDecorator : IModelProvider
                 throw new InvalidOperationException("Provider execution failed without an exception.");
             }
 
+            if (failedEvent is not null && (emittedEvent || !ProviderStreamFailureClassifier.IsTransientFailedEvent(failedEvent)))
+            {
+                // Partial output was already streamed (cannot replay) or the failure is not retryable:
+                // surface the original failed event so callers can classify it (auth, context overflow, ...).
+                RecordFailureAndOpenCircuitIfNeeded();
+                yield return failedEvent;
+                yield break;
+            }
+
             if (!IsTransient(attemptException))
             {
                 RecordFailureAndOpenCircuitIfNeeded();
@@ -144,6 +168,12 @@ internal sealed class ResilientProviderDecorator : IModelProvider
             RecordFailureAndOpenCircuitIfNeeded();
             if (emittedEvent || attempt >= _options.MaxRetries || IsCircuitOpen())
             {
+                if (failedEvent is not null)
+                {
+                    yield return failedEvent;
+                    yield break;
+                }
+
                 break;
             }
 
@@ -166,23 +196,37 @@ internal sealed class ResilientProviderDecorator : IModelProvider
             lastException);
     }
 
-    private void ThrowIfCircuitOpen(ProviderRequest request)
+    private HalfOpenProbe? ThrowIfCircuitOpen(ProviderRequest request)
     {
         lock (_lock)
         {
             if (!_circuitOpen)
             {
-                return;
+                return null;
             }
 
-            var elapsed = DateTimeOffset.UtcNow - _circuitOpenedAt;
+            var now = DateTimeOffset.UtcNow;
+            var elapsed = now - _circuitOpenedAt;
             if (elapsed >= _options.CircuitBreakerBreakDuration)
             {
-                _circuitOpen = false;
-                _logger.LogInformation(
-                    "Circuit breaker entering half-open state for provider {Provider}. Allowing probe request.",
-                    ProviderName);
-                return;
+                // Half-open: admit exactly one probe at a time. A probe that never reports back (stream never
+                // enumerated) expires after the request timeout so the breaker cannot wedge.
+                var probeInFlight = _halfOpenProbe is { } current
+                    && now - current.StartedAt < _options.RequestTimeout;
+                if (!probeInFlight)
+                {
+                    var probe = _halfOpenProbe = new HalfOpenProbe(now);
+                    _logger.LogInformation(
+                        "Circuit breaker entering half-open state for provider {Provider}. Allowing probe request.",
+                        ProviderName);
+                    return probe;
+                }
+
+                throw new ProviderExecutionException(
+                    ProviderName,
+                    request.Model,
+                    ProviderFailureKind.StreamFailed,
+                    $"Circuit breaker for provider '{ProviderName}' is half-open and a probe request is already in flight.");
             }
 
             var remaining = _options.CircuitBreakerBreakDuration - elapsed;
@@ -200,24 +244,29 @@ internal sealed class ResilientProviderDecorator : IModelProvider
 
     private static bool IsTransient(Exception exception)
     {
+        if (exception is ProviderStreamFailedEventException failedEventException)
+        {
+            return ProviderStreamFailureClassifier.IsTransientFailedEvent(failedEventException.FailedEvent);
+        }
+
         if (exception is ProviderExecutionException providerException
-            && providerException.Kind is ProviderFailureKind.AuthenticationUnavailable or ProviderFailureKind.MissingProvider)
+            && providerException.Kind is ProviderFailureKind.AuthenticationUnavailable or ProviderFailureKind.MissingProvider or ProviderFailureKind.ContextWindowExceeded)
         {
             return false;
         }
 
         return exception is not ArgumentException
-            && exception is HttpRequestException or OperationCanceledException or TimeoutException or IOException;
+            && (exception is OperationCanceledException || ProviderStreamFailureClassifier.IsTransient(exception));
     }
 
     private TimeSpan ComputeDelay(int attempt, Exception exception)
     {
-        if (exception is HttpRequestException { StatusCode: HttpStatusCode.TooManyRequests } httpException
-            && httpException.Data.Contains("Retry-After")
-            && httpException.Data["Retry-After"] is int retryAfterSeconds and > 0)
+        var retryAfter = exception is ProviderStreamFailedEventException failedEventException
+            ? ProviderStreamFailureClassifier.TryGetRetryAfter(failedEventException.FailedEvent)
+            : ProviderStreamFailureClassifier.TryGetRetryAfter(exception);
+        if (retryAfter is { } hinted && hinted > TimeSpan.Zero)
         {
-            var retryAfter = TimeSpan.FromSeconds(retryAfterSeconds);
-            return retryAfter <= _options.MaxRetryDelay ? retryAfter : _options.MaxRetryDelay;
+            return hinted <= _options.MaxRetryDelay ? hinted : _options.MaxRetryDelay;
         }
 
         var exponential = _options.InitialRetryDelay.TotalMilliseconds * Math.Pow(2, attempt);
@@ -236,6 +285,7 @@ internal sealed class ResilientProviderDecorator : IModelProvider
 
             _consecutiveFailures = 0;
             _circuitOpen = false;
+            _halfOpenProbe = null;
         }
     }
 
@@ -259,10 +309,36 @@ internal sealed class ResilientProviderDecorator : IModelProvider
 
             _circuitOpen = true;
             _circuitOpenedAt = DateTimeOffset.UtcNow;
+            _halfOpenProbe = null;
             _logger.LogError(
                 "Circuit breaker opened for provider {Provider} after {Failures} consecutive failures.",
                 ProviderName,
                 _consecutiveFailures);
         }
+    }
+
+    private sealed class HalfOpenProbe(DateTimeOffset startedAt)
+    {
+        public DateTimeOffset StartedAt { get; } = startedAt;
+    }
+
+    private sealed class ProbeRelease(ResilientProviderDecorator owner, HalfOpenProbe probe) : IDisposable
+    {
+        public void Dispose()
+        {
+            lock (owner._lock)
+            {
+                if (ReferenceEquals(owner._halfOpenProbe, probe))
+                {
+                    owner._halfOpenProbe = null;
+                }
+            }
+        }
+    }
+
+    private sealed class ProviderStreamFailedEventException(ProviderEvent failedEvent)
+        : Exception(failedEvent.Content ?? "Provider stream reported a failure.")
+    {
+        public ProviderEvent FailedEvent { get; } = failedEvent;
     }
 }
