@@ -206,6 +206,12 @@ public sealed class ProviderRuntimeEventFlowTests
         var latestSession = await sessionStore.GetLatestAsync(workspacePath, CancellationToken.None);
         latestSession.Should().NotBeNull();
         latestSession!.State.Should().Be(SessionLifecycleState.Failed);
+
+        // The request and the text streamed before the failure stay in the session log.
+        var events = await serviceProvider.GetRequiredService<IEventStore>().ReadAllAsync(workspacePath, latestSession.Id, CancellationToken.None);
+        events.Should().ContainSingle(runtimeEvent => runtimeEvent is ProviderStartedEvent);
+        events.OfType<ProviderDeltaEvent>().Select(delta => delta.Content).Should().ContainSingle().Which.Should().Be("partial");
+        events.OfType<ProviderCompletedEvent>().Should().ContainSingle(completed => completed.Kind == "failed");
     }
 
     /// <summary>

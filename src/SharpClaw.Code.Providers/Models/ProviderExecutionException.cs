@@ -1,3 +1,5 @@
+using SharpClaw.Code.Protocol.Models;
+
 namespace SharpClaw.Code.Providers.Models;
 
 /// <summary>
@@ -13,17 +15,20 @@ public sealed class ProviderExecutionException : Exception
     /// <param name="kind">The classified failure kind.</param>
     /// <param name="message">The failure message.</param>
     /// <param name="innerException">The underlying exception, if any.</param>
+    /// <param name="invocations">The provider requests sent during the failed run, each with the events it streamed before the failure.</param>
     public ProviderExecutionException(
         string providerName,
         string model,
         ProviderFailureKind kind,
         string message,
-        Exception? innerException = null)
+        Exception? innerException = null,
+        IReadOnlyList<ProviderInvocationRecord>? invocations = null)
         : base(message, innerException)
     {
         ProviderName = providerName;
         Model = model;
         Kind = kind;
+        Invocations = invocations;
     }
 
     /// <summary>
@@ -40,4 +45,18 @@ public sealed class ProviderExecutionException : Exception
     /// Gets the classified provider failure kind.
     /// </summary>
     public ProviderFailureKind Kind { get; }
+
+    /// <summary>
+    /// Gets the provider requests sent during the failed run, each with the events it streamed before the failure.
+    /// Null when the failure happened before any request was sent.
+    /// </summary>
+    public IReadOnlyList<ProviderInvocationRecord>? Invocations { get; }
+
+    /// <summary>
+    /// Returns a copy of this failure that carries <paramref name="invocations"/>.
+    /// </summary>
+    /// <param name="invocations">The provider requests and the events each streamed before the failure.</param>
+    /// <returns>A failure with the same provider, model, kind, message and inner exception.</returns>
+    public ProviderExecutionException WithInvocations(IReadOnlyList<ProviderInvocationRecord> invocations)
+        => new(ProviderName, Model, Kind, Message, InnerException, invocations);
 }

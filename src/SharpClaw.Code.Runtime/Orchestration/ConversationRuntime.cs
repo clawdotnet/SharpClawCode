@@ -456,6 +456,7 @@ public sealed class ConversationRuntime(
         }
         catch (ProviderExecutionException exception)
         {
+            await AppendProviderFailureEventsAsync(workspacePath, session.Id, turnId, exception, runtimeEvents).ConfigureAwait(false);
             if (!mutationsPersisted) session = await PreserveInterruptedMutationsAsync(workspacePath, session, turnId, completedMutations ?? capturedMutations?.ToSnapshot() ?? [], mutationCheckpointId).ConfigureAwait(false);
             session = await PersistTurnFailureAsync(
                 workspacePath,
@@ -888,6 +889,28 @@ public sealed class ConversationRuntime(
         await checkpointStore.SaveAsync(workspacePath, checkpoint, cleanup.Token).ConfigureAwait(false);
         latest = latest with { LastCheckpointId = id };
         return await checkpointMutationCoordinator.ApplyRecordedMutationsAsync(workspacePath, latest, turnId, id, operations, cleanup.Token).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Logs the provider requests and streamed events of a failed turn, so the session log shows what the provider
+    /// sent before it failed. Best effort: a logging failure must not replace the provider failure being reported.
+    /// </summary>
+    private async Task AppendProviderFailureEventsAsync(string workspacePath, string sessionId, string turnId, ProviderExecutionException exception, List<RuntimeEvent> collectedEvents)
+    {
+        if (exception.Invocations is not { Count: > 0 } invocations) return;
+        try
+        {
+            foreach (var invocation in invocations)
+            {
+                await AppendProviderEventsAsync(workspacePath, sessionId, turnId,
+                    new TurnRunResult(string.Empty, new UsageSnapshot(0, 0, 0, 0, null), string.Empty, invocation.Request, invocation.Events),
+                    collectedEvents, CancellationToken.None).ConfigureAwait(false);
+            }
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            logger.LogWarning(error, "Could not log the provider events of failed turn {TurnId} in session {SessionId}.", turnId, sessionId);
+        }
     }
 
     private async Task AppendProviderEventsAsync(
