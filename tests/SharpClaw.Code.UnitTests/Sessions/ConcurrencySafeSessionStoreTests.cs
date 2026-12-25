@@ -1,7 +1,10 @@
+using System.Reflection;
 using FluentAssertions;
+using SharpClaw.Code.Infrastructure.Abstractions;
 using SharpClaw.Code.Infrastructure.Services;
 using SharpClaw.Code.Protocol.Enums;
 using SharpClaw.Code.Protocol.Models;
+using SharpClaw.Code.Sessions.Abstractions;
 using SharpClaw.Code.Sessions.Concurrency;
 using SharpClaw.Code.Sessions.Storage;
 using SharpClaw.Code.UnitTests.Support;
@@ -18,12 +21,16 @@ public sealed class ConcurrencySafeSessionStoreTests : IDisposable
     private readonly LocalFileSystem fileSystem = new();
     private readonly ConcurrencySafeSessionStore store;
     private readonly SessionUpdateCoordinator coordinator;
+    private readonly FaultingSessionStore faults;
+    private readonly IFileSystem overlayFiles;
 
     public ConcurrencySafeSessionStoreTests()
     {
         Directory.CreateDirectory(workspace);
         var resolver = TestRuntimeStorageResolver.Create(userRoot);
-        store = new ConcurrencySafeSessionStore(new FileSessionStore(fileSystem, resolver), fileSystem, resolver);
+        faults = new FaultingSessionStore(new FileSessionStore(fileSystem, resolver));
+        overlayFiles = FaultingOverlayFiles.Wrap(fileSystem);
+        store = new ConcurrencySafeSessionStore(faults, overlayFiles, resolver);
         coordinator = new SessionUpdateCoordinator(fileSystem, resolver);
     }
 
@@ -85,6 +92,71 @@ public sealed class ConcurrencySafeSessionStoreTests : IDisposable
         persisted!.Metadata!["key"].Should().Be("a");
     }
 
+    [Theory]
+    [InlineData(SaveFault.AfterSave, "second")]
+    [InlineData(SaveFault.BeforeSave, "first")]
+    public async Task Edit_interrupted_around_its_snapshot_save_is_kept_only_if_it_was_saved(SaveFault fault, string expected)
+    {
+        // The turn copy is stale for the whole test, and "other" shows an earlier edit keeps its protection.
+        var turnCopy = await SeedAsync(new Dictionary<string, string> { ["trusted"] = "start", ["other"] = "start" });
+        await EditAsync(session => With(With(session, "trusted", "first"), "other", "first"));
+
+        faults.Next = fault;
+        var edit = () => EditAsync(session => With(session, "trusted", "second"));
+        await edit.Should().ThrowAsync<IOException>();
+
+        // Two saves: the first settles the interrupted edit, the second must still be protected afterwards.
+        await store.SaveAsync(workspace, turnCopy, CancellationToken.None);
+        await store.SaveAsync(workspace, turnCopy, CancellationToken.None);
+
+        var persisted = await store.GetByIdAsync(workspace, turnCopy.Id, CancellationToken.None);
+        persisted!.Metadata!["trusted"].Should().Be(expected);
+        persisted.Metadata["other"].Should().Be("first");
+    }
+
+    [Fact]
+    public async Task First_edit_interrupted_right_after_its_snapshot_save_survives_a_stale_save()
+    {
+        var turnCopy = await SeedAsync(new Dictionary<string, string> { ["trusted"] = "yes" });
+
+        faults.Next = SaveFault.AfterSave;
+        var edit = () => EditAsync(session => With(session, "trusted", "no"));
+        await edit.Should().ThrowAsync<IOException>();
+        await store.SaveAsync(workspace, turnCopy, CancellationToken.None);
+
+        var persisted = await store.GetByIdAsync(workspace, turnCopy.Id, CancellationToken.None);
+        persisted!.Metadata!["trusted"].Should().Be("no");
+    }
+
+    [Fact]
+    public async Task Edit_fails_without_changing_the_session_when_it_cannot_be_protected()
+    {
+        var turnCopy = await SeedAsync(new Dictionary<string, string> { ["trusted"] = "yes" });
+
+        ((FaultingOverlayFiles)overlayFiles).FailNextOverlayWrite = true;
+        var edit = () => EditAsync(session => With(session, "trusted", "no"));
+        await edit.Should().ThrowAsync<IOException>();
+
+        var persisted = await store.GetByIdAsync(workspace, turnCopy.Id, CancellationToken.None);
+        persisted!.Metadata!["trusted"].Should().Be("yes");
+    }
+
+    [Fact]
+    public async Task Deliberate_change_interrupted_right_after_its_snapshot_save_stays_the_latest_value()
+    {
+        var turnCopy = await SeedAsync(new Dictionary<string, string> { ["todos"] = "start" });
+        await EditAsync(session => With(session, "todos", "external"));
+        var fresh = await store.GetByIdAsync(workspace, turnCopy.Id, CancellationToken.None);
+
+        faults.Next = SaveFault.AfterSave;
+        var save = () => store.SaveAsync(workspace, With(fresh!, "todos", "agent"), CancellationToken.None);
+        await save.Should().ThrowAsync<IOException>();
+        await store.SaveAsync(workspace, turnCopy, CancellationToken.None);
+
+        var persisted = await store.GetByIdAsync(workspace, turnCopy.Id, CancellationToken.None);
+        persisted!.Metadata!["todos"].Should().Be("agent");
+    }
+
     public void Dispose()
     {
         TestDirectoryCleanup.DeleteIfExists(workspace);
@@ -128,5 +200,66 @@ public sealed class ConcurrencySafeSessionStoreTests : IDisposable
             : new Dictionary<string, string>(session.Metadata);
         metadata[key] = value;
         return session with { Metadata = metadata };
+    }
+
+    /// <summary>Forwards to a real file system, but can fail one overlay write.</summary>
+    public class FaultingOverlayFiles : DispatchProxy
+    {
+        private IFileSystem inner = null!;
+
+        public bool FailNextOverlayWrite { get; set; }
+
+        public static IFileSystem Wrap(IFileSystem inner)
+        {
+            var proxy = Create<IFileSystem, FaultingOverlayFiles>();
+            ((FaultingOverlayFiles)proxy).inner = inner;
+            return proxy;
+        }
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            if (FailNextOverlayWrite
+                && targetMethod!.Name == nameof(IFileSystem.WriteAllTextAsync)
+                && args![0] is string path
+                && Path.GetFileName(path) == SessionUpdateScope.OverlayFileName)
+            {
+                FailNextOverlayWrite = false;
+                return Task.FromException(new IOException("The overlay write failed."));
+            }
+
+            return targetMethod!.Invoke(inner, BindingFlags.DoNotWrapExceptions, null, args, null);
+        }
+    }
+
+    /// <summary>Where the next snapshot save is interrupted.</summary>
+    public enum SaveFault
+    {
+        None,
+        BeforeSave,
+        AfterSave,
+    }
+
+    /// <summary>Interrupts one save just before or just after the snapshot becomes durable.</summary>
+    private sealed class FaultingSessionStore(ISessionStore inner) : ISessionStore
+    {
+        public SaveFault Next { get; set; }
+
+        public async Task SaveAsync(string workspacePath, ConversationSession session, CancellationToken cancellationToken)
+        {
+            var fault = Next;
+            Next = SaveFault.None;
+            if (fault == SaveFault.BeforeSave) throw new IOException("Interrupted before the snapshot save.");
+            await inner.SaveAsync(workspacePath, session, cancellationToken);
+            if (fault == SaveFault.AfterSave) throw new IOException("Interrupted after the snapshot save.");
+        }
+
+        public Task<ConversationSession?> GetByIdAsync(string workspacePath, string sessionId, CancellationToken cancellationToken)
+            => inner.GetByIdAsync(workspacePath, sessionId, cancellationToken);
+
+        public Task<ConversationSession?> GetLatestAsync(string workspacePath, CancellationToken cancellationToken)
+            => inner.GetLatestAsync(workspacePath, cancellationToken);
+
+        public Task<IReadOnlyList<ConversationSession>> ListAllAsync(string workspacePath, CancellationToken cancellationToken)
+            => inner.ListAllAsync(workspacePath, cancellationToken);
     }
 }
