@@ -160,12 +160,51 @@ public sealed class AutomaticVerificationTests
         finalHistory.Should().ContainSingle(block => block.Text == "Constraint 2");
     }
 
+    /// <summary>
+    /// When recording a turn's edits fails, and preservation's retry fails too and falls back to the stored snapshot
+    /// (which still names the previous turn's checkpoint), the failed session must reference this turn's checkpoint.
+    /// </summary>
+    [Fact]
+    public async Task Failed_turn_keeps_its_own_checkpoint_when_preservation_falls_back_to_the_stored_snapshot()
+    {
+        using var fixture = new Fixture();
+        var agent = new RecordingAgent();
+        FailingRecordingSessionStore? store = null;
+        using var provider = Provider(agent, new FixedVerification(), inner => store = new FailingRecordingSessionStore(inner));
+        var runtime = provider.GetRequiredService<IConversationRuntime>();
+
+        var first = await runtime.RunPromptAsync(Request(fixture.Root, 0), CancellationToken.None);
+        var firstCheckpoint = first.Session.LastCheckpointId;
+        firstCheckpoint.Should().NotBeNull();
+
+        // Every save that would record a second mutation in the undo history fails: the turn's own recording,
+        // then preservation's retry. The failure save itself carries no new history, so it succeeds.
+        store!.FailWhenHistoryReaches = 2;
+        var second = () => runtime.RunPromptAsync(Request(fixture.Root, 0) with { SessionId = first.Session.Id }, CancellationToken.None);
+        await second.Should().ThrowAsync<InvalidOperationException>().WithMessage("*injected*");
+
+        var failed = await provider.GetRequiredService<ISessionStore>().GetByIdAsync(fixture.Root, first.Session.Id, CancellationToken.None);
+        failed!.State.Should().Be(SessionLifecycleState.Failed);
+        failed.LastCheckpointId.Should().NotBe(firstCheckpoint, "the failed turn stored its own, newer checkpoint");
+        var latestCheckpoint = await provider.GetRequiredService<ICheckpointStore>().GetLatestAsync(fixture.Root, first.Session.Id, CancellationToken.None);
+        failed.LastCheckpointId.Should().Be(latestCheckpoint!.Id);
+    }
+
     private static RunPromptRequest Request(string root, int budget) => new("make the change", null, root, PermissionMode.DangerFullAccess, OutputFormat.Json,
         new() { [SharpClawWorkflowMetadataKeys.VerificationEnabled] = "true", [SharpClawWorkflowMetadataKeys.VerificationMaxRepairIterations] = budget.ToString(), [SharpClawWorkflowMetadataKeys.VerificationTimeoutSeconds] = "900" }, AgentId: "fixture-agent", IsInteractive: false);
-    private static ServiceProvider Provider(RecordingAgent agent, FixedVerification verification)
+    private static ServiceProvider Provider(RecordingAgent agent, FixedVerification verification, Func<ISessionStore, ISessionStore>? decorateSessions = null)
     {
         var services = new ServiceCollection();
         services.AddSharpClawRuntime();
+        if (decorateSessions is not null)
+        {
+            var original = services.Last(descriptor => descriptor.ServiceType == typeof(ISessionStore));
+            services.Remove(original);
+            services.AddSingleton<ISessionStore>(sp => decorateSessions((ISessionStore)(original.ImplementationInstance
+                ?? original.ImplementationFactory?.Invoke(sp)
+                ?? ActivatorUtilities.CreateInstance(sp, original.ImplementationType!))));
+        }
+
         services.AddSingleton<ISharpClawAgent>(agent);
         services.AddSingleton<IVerificationService>(verification);
         services.AddSingleton<IPromptContextAssembler, SimplePrompt>();
@@ -199,6 +238,27 @@ public sealed class AutomaticVerificationTests
         {
             var request = new ProviderRequest("request-" + Guid.NewGuid(), context.SessionId, context.TurnId, "fixture", "fixture-model", context.Prompt, null, context.OutputFormat, null, null);
             return new("fixture-agent", "fixture", "agent completed", new(2, 3, 0, 5, null), "completed", request, [new("event-" + Guid.NewGuid(), request.Id, "completed", DateTimeOffset.UtcNow, "done", true, new(2, 3, 0, 5, null))]);
+        }
+    }
+    private sealed class FailingRecordingSessionStore(ISessionStore inner) : ISessionStore
+    {
+        internal int FailWhenHistoryReaches { get; set; } = int.MaxValue;
+        public Task SaveAsync(string workspacePath, ConversationSession session, CancellationToken cancellationToken)
+            => HistoryLength(session) >= FailWhenHistoryReaches
+                ? throw new InvalidOperationException("injected session save failure")
+                : inner.SaveAsync(workspacePath, session, cancellationToken);
+        public Task<ConversationSession?> GetByIdAsync(string workspacePath, string sessionId, CancellationToken cancellationToken) => inner.GetByIdAsync(workspacePath, sessionId, cancellationToken);
+        public Task<ConversationSession?> GetLatestAsync(string workspacePath, CancellationToken cancellationToken) => inner.GetLatestAsync(workspacePath, cancellationToken);
+        public Task<IReadOnlyList<ConversationSession>> ListAllAsync(string workspacePath, CancellationToken cancellationToken) => inner.ListAllAsync(workspacePath, cancellationToken);
+        private static int HistoryLength(ConversationSession session)
+        {
+            if (session.Metadata is null || !session.Metadata.TryGetValue(SharpClawWorkflowMetadataKeys.UndoRedoStateJson, out var json)) return 0;
+            using var document = JsonDocument.Parse(json);
+            foreach (var property in document.RootElement.EnumerateObject())
+            {
+                if (property.Name.Equals("mutationHistory", StringComparison.OrdinalIgnoreCase)) return property.Value.GetArrayLength();
+            }
+            return 0;
         }
     }
     private sealed class FixedVerification : IVerificationService
