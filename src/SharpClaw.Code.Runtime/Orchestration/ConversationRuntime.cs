@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using SharpClaw.Code.Infrastructure.Abstractions;
@@ -252,6 +253,7 @@ public sealed class ConversationRuntime(
         var capturedMutations = mutationJournal?.Begin(session.Id, turnId);
         IReadOnlyList<FileMutationOperation>? completedMutations = null;
         string? mutationCheckpointId = null;
+        string? savedTurnCheckpointId = null; // set only once this turn's checkpoint is durably stored
         var mutationsPersisted = false;
         try
         {
@@ -347,6 +349,7 @@ public sealed class ConversationRuntime(
                 });
 
             await checkpointStore.SaveAsync(workspacePath, checkpoint, cancellationToken).ConfigureAwait(false);
+            savedTurnCheckpointId = checkpointId;
 
             var metadata = CloneMetadata(session.Metadata);
             metadata[LastTurnSequenceKey] = turnSequenceNumber.ToString(CultureInfo.InvariantCulture);
@@ -442,14 +445,15 @@ public sealed class ConversationRuntime(
         }
         catch (OperationCanceledException exception)
         {
-            if (!mutationsPersisted) session = await PreserveInterruptedMutationsAsync(workspacePath, session, turnId, completedMutations ?? capturedMutations?.ToSnapshot() ?? [], mutationCheckpointId).ConfigureAwait(false);
+            string? preservedCheckpointId = null;
+            if (!mutationsPersisted) (session, preservedCheckpointId) = await PreserveInterruptedMutationsAsync(workspacePath, session, turnId, completedMutations ?? capturedMutations?.ToSnapshot() ?? [], mutationCheckpointId).ConfigureAwait(false);
             session = await PersistTurnFailureAsync(
                 workspacePath,
                 session,
                 turnId,
                 runtimeEvents,
                 CanceledTurnReason,
-                mutationCheckpointId,
+                preservedCheckpointId ?? savedTurnCheckpointId,
                 CancellationToken.None).ConfigureAwait(false);
             logger.LogWarning(
                 exception,
@@ -460,14 +464,15 @@ public sealed class ConversationRuntime(
         }
         catch (ProviderExecutionException exception)
         {
-            if (!mutationsPersisted) session = await PreserveInterruptedMutationsAsync(workspacePath, session, turnId, completedMutations ?? capturedMutations?.ToSnapshot() ?? [], mutationCheckpointId).ConfigureAwait(false);
+            string? preservedCheckpointId = null;
+            if (!mutationsPersisted) (session, preservedCheckpointId) = await PreserveInterruptedMutationsAsync(workspacePath, session, turnId, completedMutations ?? capturedMutations?.ToSnapshot() ?? [], mutationCheckpointId).ConfigureAwait(false);
             session = await PersistTurnFailureAsync(
                 workspacePath,
                 session,
                 turnId,
                 runtimeEvents,
                 FormatProviderFailureReason(exception),
-                mutationCheckpointId,
+                preservedCheckpointId ?? savedTurnCheckpointId,
                 CancellationToken.None).ConfigureAwait(false);
             logger.LogError(
                 exception,
@@ -479,14 +484,15 @@ public sealed class ConversationRuntime(
         }
         catch (Exception exception)
         {
-            if (!mutationsPersisted) session = await PreserveInterruptedMutationsAsync(workspacePath, session, turnId, completedMutations ?? capturedMutations?.ToSnapshot() ?? [], mutationCheckpointId).ConfigureAwait(false);
+            string? preservedCheckpointId = null;
+            if (!mutationsPersisted) (session, preservedCheckpointId) = await PreserveInterruptedMutationsAsync(workspacePath, session, turnId, completedMutations ?? capturedMutations?.ToSnapshot() ?? [], mutationCheckpointId).ConfigureAwait(false);
             session = await PersistTurnFailureAsync(
                 workspacePath,
                 session,
                 turnId,
                 runtimeEvents,
                 string.IsNullOrWhiteSpace(exception.Message) ? FailedTurnReason : exception.Message,
-                mutationCheckpointId,
+                preservedCheckpointId ?? savedTurnCheckpointId,
                 CancellationToken.None).ConfigureAwait(false);
             logger.LogError(
                 exception,
@@ -560,11 +566,16 @@ public sealed class ConversationRuntime(
         var permission = ClampPermissionModeForCustomCommand(context.PermissionMode, definition.PermissionMode);
         // Without an explicit context mode, the command inherits the target session's persisted mode (as a plain
         // prompt would), so a command's Build override cannot switch a Plan or Research session out of its mode.
-        var sessionId = context.SessionId;
+        // Consume buffered editor context before choosing the target session: a session the editor selected must
+        // decide both the inherited mode and where the command runs. RunPromptAsync then finds the buffer empty.
+        var enriched = EnrichRequestWithEditorIngress(
+            workspace,
+            new RunPromptRequest(expanded, context.SessionId, workspace, permission, context.OutputFormat, Metadata: metadata));
+        var sessionId = enriched.SessionId;
         var contextPrimary = context.PrimaryMode;
         if (contextPrimary is null)
         {
-            var probe = new RunPromptRequest(expanded, context.SessionId, workspace, permission, context.OutputFormat, Metadata: null);
+            var probe = enriched with { Metadata = null };
             var target = await ResolveSessionAsync(workspace, probe, cancellationToken).ConfigureAwait(false);
             if (target is not null)
             {
@@ -582,7 +593,7 @@ public sealed class ConversationRuntime(
                 WorkingDirectory: workspace,
                 PermissionMode: permission,
                 OutputFormat: context.OutputFormat,
-                Metadata: metadata,
+                Metadata: enriched.Metadata,
                 PrimaryMode: primary,
                 AgentId: definition.AgentId,
                 IsInteractive: context.IsInteractive,
@@ -1297,12 +1308,18 @@ public sealed class ConversationRuntime(
         }
     }
 
-    private async Task<ConversationSession> PreserveInterruptedMutationsAsync(string workspacePath, ConversationSession session, string turnId, IReadOnlyList<FileMutationOperation> operations, string? checkpointId)
+    /// <summary>
+    /// Records edits from an interrupted turn. Also returns the id of a checkpoint that preservation stored, even
+    /// if a later step failed, so the failure save can reference it rather than an older durable checkpoint.
+    /// </summary>
+    private async Task<(ConversationSession Session, string? SavedCheckpointId)> PreserveInterruptedMutationsAsync(string workspacePath, ConversationSession session, string turnId, IReadOnlyList<FileMutationOperation> operations, string? checkpointId)
     {
-        if (operations.Count == 0) return session;
+        if (operations.Count == 0) return (session, null);
+        var saved = new StrongBox<string?>();
         try
         {
-            return await PreserveInterruptedMutationsCoreAsync(workspacePath, session, turnId, operations, checkpointId).ConfigureAwait(false);
+            var preserved = await PreserveInterruptedMutationsCoreAsync(workspacePath, session, turnId, operations, checkpointId, saved).ConfigureAwait(false);
+            return (preserved, saved.Value);
         }
         catch (Exception exception)
         {
@@ -1314,25 +1331,29 @@ public sealed class ConversationRuntime(
             try
             {
                 using var reread = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-                return await sessionStore.GetByIdAsync(workspacePath, session.Id, reread.Token).ConfigureAwait(false) ?? session;
+                return (await sessionStore.GetByIdAsync(workspacePath, session.Id, reread.Token).ConfigureAwait(false) ?? session, saved.Value);
             }
             catch (Exception rereadException)
             {
                 logger.LogDebug(rereadException, "Could not re-read session {SessionId} after a preservation failure.", session.Id);
-                return session;
+                return (session, saved.Value);
             }
         }
     }
 
-    private async Task<ConversationSession> PreserveInterruptedMutationsCoreAsync(string workspacePath, ConversationSession session, string turnId, IReadOnlyList<FileMutationOperation> operations, string? checkpointId)
+    private async Task<ConversationSession> PreserveInterruptedMutationsCoreAsync(string workspacePath, ConversationSession session, string turnId, IReadOnlyList<FileMutationOperation> operations, string? checkpointId, StrongBox<string?> saved)
     {
         using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var latest = await sessionStore.GetByIdAsync(workspacePath, session.Id, cleanup.Token).ConfigureAwait(false) ?? session;
         var id = checkpointId ?? CreateIdentifier("checkpoint");
-        if (mutationSets is not null && await mutationSets.GetAsync(workspacePath, session.Id, id, cleanup.Token).ConfigureAwait(false) is not null) return latest;
+        if (mutationSets is not null && await mutationSets.GetAsync(workspacePath, session.Id, id, cleanup.Token).ConfigureAwait(false) is not null)
+        {
+            return latest; // already recorded; the turn's own checkpoint id, if saved, is passed separately
+        }
         var checkpoint = new RuntimeCheckpoint(id, session.Id, turnId, systemClock.UtcNow, "Recoverable edits from an interrupted turn.",
             pathService.Combine(".sharpclaw", "sessions", session.Id, "checkpoints", id + ".json"), "Inspect or undo the recorded edits before continuing.", new Dictionary<string, string> { ["interrupted"] = "true" });
         await checkpointStore.SaveAsync(workspacePath, checkpoint, cleanup.Token).ConfigureAwait(false);
+        saved.Value = id;
         latest = latest with { LastCheckpointId = id };
         return await checkpointMutationCoordinator.ApplyRecordedMutationsAsync(workspacePath, latest, turnId, id, operations, cleanup.Token).ConfigureAwait(false);
     }
@@ -1477,8 +1498,12 @@ public sealed class ConversationRuntime(
         var failedState = stateMachine.Transition(session.State, RuntimeLifecycleTransition.Fail);
         var failedAtUtc = systemClock.UtcNow;
         var stateBeforeFailure = session.State;
-        var updatedSession = await MergeDurableRecoveryStateAsync(workspacePath, session, turnCheckpointId).ConfigureAwait(false) with
+        var merged = await MergeDurableRecoveryStateAsync(workspacePath, session).ConfigureAwait(false);
+        var updatedSession = merged with
         {
+            // A checkpoint this turn stored is the newest one, even when preservation fell back to an older
+            // durable snapshot or the stored snapshot could not be re-read.
+            LastCheckpointId = turnCheckpointId ?? merged.LastCheckpointId,
             State = failedState,
             UpdatedAtUtc = failedAtUtc,
             ActiveTurnId = null,
@@ -1505,11 +1530,9 @@ public sealed class ConversationRuntime(
     /// <summary>
     /// Failure handling may run with an in-memory session that predates recovery data already made durable
     /// (recorded mutation sets, partial-undo markers, checkpoints). Carry that state over from the stored
-    /// snapshot so recording the failure never hides recoverable edits from undo. A checkpoint this turn
-    /// created (<paramref name="turnCheckpointId"/>) is the newest one and is kept even when the stored snapshot
-    /// still names an older checkpoint; preservation reuses that same id, so the two cannot diverge.
+    /// snapshot so recording the failure never hides recoverable edits from undo.
     /// </summary>
-    private async Task<ConversationSession> MergeDurableRecoveryStateAsync(string workspacePath, ConversationSession session, string? turnCheckpointId)
+    private async Task<ConversationSession> MergeDurableRecoveryStateAsync(string workspacePath, ConversationSession session)
     {
         ConversationSession? durable;
         try
@@ -1540,10 +1563,7 @@ public sealed class ConversationRuntime(
         return session with
         {
             Metadata = metadata,
-            LastCheckpointId = turnCheckpointId is not null
-                && string.Equals(session.LastCheckpointId, turnCheckpointId, StringComparison.Ordinal)
-                    ? session.LastCheckpointId
-                    : durable.LastCheckpointId ?? session.LastCheckpointId,
+            LastCheckpointId = durable.LastCheckpointId ?? session.LastCheckpointId,
         };
     }
 

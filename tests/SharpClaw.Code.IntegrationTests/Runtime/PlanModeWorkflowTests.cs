@@ -110,6 +110,55 @@ public sealed class PlanModeWorkflowTests
         result.Session.Metadata![SharpClawWorkflowMetadataKeys.PrimaryMode].Should().BeEquivalentTo(nameof(PrimaryMode.Plan));
     }
 
+    [Fact]
+    public async Task ExecuteCustomCommand_without_session_or_mode_should_run_in_the_editor_selected_session()
+    {
+        var workspacePath = CreateTemporaryWorkspace();
+        Directory.CreateDirectory(Path.Combine(workspacePath, ".sharpclaw", "commands"));
+        await File.WriteAllTextAsync(
+            Path.Combine(workspacePath, ".sharpclaw", "commands", "ship.md"),
+            """
+            ---
+            description: Try to switch to build mode
+            primaryMode: build
+            ---
+            Implement $ARGUMENTS
+            """);
+        using var serviceProvider = CreateRuntimeServices(services =>
+        {
+            services.AddSingleton<IProviderRequestPreflight, PassthroughPreflight>();
+            services.AddSingleton<IAuthFlowService, AlwaysAuthenticatedAuthFlowService>();
+            services.AddSingleton<IModelProviderResolver, PlanModelProviderResolver>();
+        });
+        var runtime = serviceProvider.GetRequiredService<IConversationRuntime>();
+        var commands = serviceProvider.GetRequiredService<IRuntimeCommandService>();
+        var metadata = new Dictionary<string, string> { ["provider"] = "plan-provider", ["model"] = "plan-model" };
+
+        // The editor's session is in plan mode; a newer build-mode session is the workspace's latest.
+        var editorSession = await runtime.RunPromptAsync(
+            new RunPromptRequest("Plan the next slice", null, workspacePath, PermissionMode.WorkspaceWrite, OutputFormat.Text, metadata, PrimaryMode: PrimaryMode.Plan),
+            CancellationToken.None);
+        var latestSession = await runtime.CreateSessionAsync(workspacePath, PermissionMode.WorkspaceWrite, OutputFormat.Text, CancellationToken.None);
+        latestSession.Id.Should().NotBe(editorSession.Session.Id);
+        serviceProvider.GetRequiredService<IEditorContextBuffer>().Publish(
+            new EditorContextPayload(workspacePath, Path.Combine(workspacePath, "Program.cs"), null, editorSession.Session.Id));
+
+        var result = await commands.ExecuteCustomCommandAsync(
+            "ship",
+            "the slice",
+            new RuntimeCommandContext(
+                WorkingDirectory: workspacePath,
+                Model: "plan-model",
+                PermissionMode: PermissionMode.WorkspaceWrite,
+                OutputFormat: OutputFormat.Text,
+                PrimaryMode: null,
+                SessionId: null),
+            CancellationToken.None);
+
+        result.Session.Id.Should().Be(editorSession.Session.Id, "buffered editor context selects the session the command runs in");
+        result.PlanResult.Should().NotBeNull("the command inherits the editor-selected session's plan mode");
+    }
+
     private static string CreateTemporaryWorkspace()
     {
         var workspacePath = Path.Combine(Path.GetTempPath(), "sharpclaw-plan-mode-tests", Guid.NewGuid().ToString("N"));
