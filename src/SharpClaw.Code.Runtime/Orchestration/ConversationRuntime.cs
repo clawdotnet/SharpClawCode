@@ -891,20 +891,25 @@ public sealed class ConversationRuntime(
         return await checkpointMutationCoordinator.ApplyRecordedMutationsAsync(workspacePath, latest, turnId, id, operations, cleanup.Token).ConfigureAwait(false);
     }
 
+    /// <summary>How long a failed turn may spend logging its provider events before failure handling moves on.</summary>
+    internal static readonly TimeSpan FailedTurnEventLogTimeout = TimeSpan.FromSeconds(10);
+
     /// <summary>
     /// Logs the provider requests and streamed events of a failed turn, so the session log shows what the provider
-    /// sent before it failed. Best effort: a logging failure must not replace the provider failure being reported.
+    /// sent before it failed. Best effort and bounded by <see cref="FailedTurnEventLogTimeout"/>: the session lock is
+    /// still held, so a slow sink or hook must not delay saving the failure, and a logging error must not replace it.
     /// </summary>
     private async Task AppendProviderFailureEventsAsync(string workspacePath, string sessionId, string turnId, ProviderExecutionException exception, List<RuntimeEvent> collectedEvents)
     {
         if (exception.Invocations is not { Count: > 0 } invocations) return;
+        using var deadline = new CancellationTokenSource(FailedTurnEventLogTimeout);
         try
         {
             foreach (var invocation in invocations)
             {
                 await AppendProviderEventsAsync(workspacePath, sessionId, turnId,
                     new TurnRunResult(string.Empty, new UsageSnapshot(0, 0, 0, 0, null), string.Empty, invocation.Request, invocation.Events),
-                    collectedEvents, CancellationToken.None).ConfigureAwait(false);
+                    collectedEvents, deadline.Token).ConfigureAwait(false);
             }
         }
         catch (Exception error) when (error is not OutOfMemoryException)
