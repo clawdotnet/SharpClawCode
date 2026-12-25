@@ -30,9 +30,15 @@ public sealed partial class WebSearchService(
         }
 
         var endpoint = resolvedOptions.EndpointTemplate.Replace("{query}", Uri.EscapeDataString(query), StringComparison.Ordinal);
-        using var response = await ResilientHttpGet.GetAsync(httpClient, endpoint, cancellationToken).ConfigureAwait(false);
-        response.EnsureSuccessStatusCode();
-        var html = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        var html = await ResilientHttpGet.WithinTimeoutAsync(
+            httpClient,
+            async ct =>
+            {
+                using var response = await ResilientHttpGet.GetAsync(httpClient, endpoint, ct).ConfigureAwait(false);
+                response.EnsureSuccessStatusCode();
+                return await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            },
+            cancellationToken).ConfigureAwait(false);
 
         var linkMatches = ResultLinkRegex().Matches(html);
         if (linkMatches.Count == 0 && html.Length > 0)

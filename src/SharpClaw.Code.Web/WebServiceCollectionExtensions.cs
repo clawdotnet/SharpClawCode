@@ -25,6 +25,8 @@ public static class WebServiceCollectionExtensions
         ArgumentNullException.ThrowIfNull(configuration);
         services.AddOptions<WebSearchOptions>()
             .Bind(configuration.GetSection(WebSectionName));
+        services.AddOptions<WebFetchOptions>()
+            .Bind(configuration.GetSection($"{WebSectionName}:Fetch"));
         return AddSharpClawWebCore(services);
     }
 
@@ -44,8 +46,11 @@ public static class WebServiceCollectionExtensions
         services.AddSingleton<IValidateOptions<WebSearchOptions>, WebSearchOptionsValidator>();
         services.AddHttpClient<IWebSearchService, WebSearchService>()
             .ConfigureHttpClient(client => client.Timeout = TimeSpan.FromSeconds(60));
+        services.AddOptions<WebFetchOptions>();
         services.AddHttpClient<IWebFetchService, WebFetchService>()
-            .ConfigureHttpClient(client => client.Timeout = TimeSpan.FromSeconds(60));
+            .ConfigureHttpClient(client => client.Timeout = TimeSpan.FromSeconds(60))
+            .ConfigurePrimaryHttpMessageHandler(serviceProvider => PublicNetwork.CreateHandler(
+                serviceProvider.GetRequiredService<IOptions<WebFetchOptions>>().Value.AllowPrivateNetworkAccess));
         return services;
     }
 }

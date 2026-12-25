@@ -5,6 +5,7 @@ using SharpClaw.Code.Protocol.Models;
 using SharpClaw.Code.Protocol.Serialization;
 using SharpClaw.Code.Runtime.Abstractions;
 using SharpClaw.Code.Sessions.Abstractions;
+using SharpClaw.Code.Sessions.Concurrency;
 
 namespace SharpClaw.Code.Runtime.Workflow;
 
@@ -70,11 +71,10 @@ public sealed class PlanWorkflowService(
                 sessionId,
                 PlanningOwnerAgentId,
                 payload.Tasks.Select(task => new ManagedTodoSeed(task.Id.Trim(), FormatTodoTitle(task), task.Status)).ToArray(),
-                cancellationToken,
-                assumeSessionLockHeld: true)
+                cancellationToken)
             .ConfigureAwait(false);
 
-        await PersistSessionSummaryAsync(workspacePath, sessionId, payload, cancellationToken, assumeSessionLockHeld: true).ConfigureAwait(false);
+        await PersistSessionSummaryAsync(workspacePath, sessionId, payload, cancellationToken).ConfigureAwait(false);
 
         return new PlanExecutionResult(
             payload.Summary.Trim(),
@@ -194,20 +194,20 @@ public sealed class PlanWorkflowService(
         string workspacePath,
         string sessionId,
         PlanGenerationPayload payload,
-        CancellationToken cancellationToken,
-        bool assumeSessionLockHeld)
+        CancellationToken cancellationToken)
     {
         var normalizedWorkspacePath = pathService.GetFullPath(workspacePath);
-        if (!assumeSessionLockHeld)
-        {
-            await using var gate = await fileSystem
-                .AcquireExclusiveFileLockAsync(storagePathResolver.GetSessionTurnLockPath(normalizedWorkspacePath, sessionId), cancellationToken)
-                .ConfigureAwait(false);
-            await PersistSessionSummaryCoreAsync(normalizedWorkspacePath, sessionId, payload, cancellationToken).ConfigureAwait(false);
-            return;
-        }
-
-        await PersistSessionSummaryCoreAsync(normalizedWorkspacePath, sessionId, payload, cancellationToken).ConfigureAwait(false);
+        await SessionUpdateScope.RunAsync(
+            fileSystem,
+            storagePathResolver,
+            normalizedWorkspacePath,
+            sessionId,
+            async ct =>
+            {
+                await PersistSessionSummaryCoreAsync(normalizedWorkspacePath, sessionId, payload, ct).ConfigureAwait(false);
+                return true;
+            },
+            cancellationToken).ConfigureAwait(false);
     }
 
     private async Task PersistSessionSummaryCoreAsync(

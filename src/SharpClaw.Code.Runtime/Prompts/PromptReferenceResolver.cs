@@ -72,6 +72,12 @@ public sealed partial class PromptReferenceResolver(
                 ? pathService.GetCanonicalFullPath(pathPart)
                 : pathService.GetCanonicalFullPath(pathService.Combine(workDirFull, pathPart));
 
+            if (!fileSystem.FileExists(resolvedFull) && !fileSystem.DirectoryExists(resolvedFull)
+                && !pathPart.StartsWith('.') && !Path.IsPathRooted(pathPart))
+            {
+                continue; // Email, annotations, and package mentions are ordinary prompt text.
+            }
+
             var outside = !IsWithinWorkspace(workspaceFull, resolvedFull);
             if (outside)
             {
@@ -287,6 +293,8 @@ public sealed partial class PromptReferenceResolver(
                     Uri: resolvedFull));
         }
 
+        if (File.Exists(resolvedFull) && new FileInfo(resolvedFull).Length > MaxDirectoryReferenceBytes)
+            throw new InvalidOperationException($"Referenced file exceeds {FormatBytes(MaxDirectoryReferenceBytes)}: '{display}'.");
         var text = await fileSystem.ReadAllTextIfExistsAsync(resolvedFull, cancellationToken).ConfigureAwait(false);
         if (text is null)
         {
@@ -407,7 +415,7 @@ public sealed partial class PromptReferenceResolver(
             foreach (var file in EnumerateSortedFiles(current))
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (!ShouldSkipPath(file))
+                if (!ShouldSkipPath(Path.GetRelativePath(directoryPath, file)))
                 {
                     yield return file;
                 }
@@ -417,7 +425,7 @@ public sealed partial class PromptReferenceResolver(
             for (var i = directories.Length - 1; i >= 0; i--)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (!ShouldSkipPath(directories[i]))
+                if (!ShouldSkipPath(Path.GetRelativePath(directoryPath, directories[i])))
                 {
                     pending.Push(directories[i]);
                 }
@@ -429,7 +437,7 @@ public sealed partial class PromptReferenceResolver(
     {
         try
         {
-            return Directory.EnumerateFiles(directoryPath, "*", SearchOption.TopDirectoryOnly)
+            return Directory.EnumerateFiles(directoryPath, "*", TopLevelNoLinks)
                 .OrderBy(static path => path, StringComparer.OrdinalIgnoreCase)
                 .ToArray();
         }
@@ -443,7 +451,7 @@ public sealed partial class PromptReferenceResolver(
     {
         try
         {
-            return Directory.EnumerateDirectories(directoryPath, "*", SearchOption.TopDirectoryOnly)
+            return Directory.EnumerateDirectories(directoryPath, "*", TopLevelNoLinks)
                 .OrderBy(static path => path, StringComparer.OrdinalIgnoreCase)
                 .ToArray();
         }
@@ -452,6 +460,16 @@ public sealed partial class PromptReferenceResolver(
             return [];
         }
     }
+
+    // Symlinks/junctions inside a referenced directory are skipped so their targets (possibly outside the
+    // workspace, e.g. ~/.ssh) are never inlined without the outside-workspace approval.
+    private static readonly EnumerationOptions TopLevelNoLinks = new()
+    {
+        RecurseSubdirectories = false,
+        AttributesToSkip = FileAttributes.ReparsePoint,
+        IgnoreInaccessible = true,
+        MatchType = MatchType.Win32,
+    };
 
     private static bool ShouldSkipPath(string path)
         => path.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
@@ -471,6 +489,6 @@ public sealed partial class PromptReferenceResolver(
             _ => "image/jpeg",
         };
 
-    [GeneratedRegex(@"@([^\s<>""|*?]+)", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"(?<![\w@])@([^\s<>""|*?]+)", RegexOptions.CultureInvariant)]
     private static partial Regex AtPathRegex();
 }

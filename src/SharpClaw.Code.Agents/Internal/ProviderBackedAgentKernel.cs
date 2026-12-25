@@ -252,7 +252,8 @@ public sealed class ProviderBackedAgentKernel(
                                     CreateProviderFailedEventMessage(provider.ProviderName, providerEvent));
                             }
 
-                            if (!providerEvent.IsTerminal && !string.IsNullOrWhiteSpace(providerEvent.Content))
+                            // Keep whitespace-only deltas (newlines, indentation): dropping them corrupts code blocks.
+                            if (!providerEvent.IsTerminal && !string.IsNullOrEmpty(providerEvent.Content))
                             {
                                 candidateTextSegments.Add(providerEvent.Content);
                             }
@@ -331,15 +332,33 @@ public sealed class ProviderBackedAgentKernel(
                 if (toolUseEvents.Count == 0)
                 {
                     // A correction arriving during the final stream must not disappear.
-                    messages.Add(new ChatMessage("assistant", [new(ContentBlockKind.Text, string.Concat(iterationTextSegments), null, null, null, null)]));
+                    var finalText = string.Concat(iterationTextSegments);
+                    if (!string.IsNullOrWhiteSpace(finalText))
+                    {
+                        messages.Add(new ChatMessage("assistant", [new(ContentBlockKind.Text, finalText, null, null, null, null)]));
+                    }
+
                     if (iteration + 1 < options.MaxToolIterations && await ApplySteeringAsync().ConfigureAwait(false)) continue;
                     outputSegments.AddRange(iterationTextSegments);
                     break;
                 }
 
+                var iterationText = string.Concat(iterationTextSegments);
+                if (iteration + 1 >= options.MaxToolIterations)
+                {
+                    // Final allowed iteration: executing these tools would cause side effects whose results the
+                    // model can never observe, so stop here and report the loop as exhausted instead.
+                    if (!string.IsNullOrEmpty(iterationText))
+                    {
+                        outputSegments.Add(iterationText);
+                    }
+
+                    iteration = options.MaxToolIterations;
+                    break;
+                }
+
                 // Build assistant message with text + tool-use content blocks
                 var assistantBlocks = new List<ContentBlock>();
-                var iterationText = string.Concat(iterationTextSegments);
                 if (!string.IsNullOrEmpty(iterationText))
                 {
                     assistantBlocks.Add(new ContentBlock(ContentBlockKind.Text, iterationText, null, null, null, null));
@@ -352,7 +371,8 @@ public sealed class ProviderBackedAgentKernel(
                         null,
                         toolUseEvent.ToolUseId,
                         toolUseEvent.ToolName,
-                        toolUseEvent.ToolInputJson,
+                        // Record exactly what the dispatcher executes; a blank input would round-trip as JSON null.
+                        string.IsNullOrWhiteSpace(toolUseEvent.ToolInputJson) ? "{}" : toolUseEvent.ToolInputJson,
                         null));
                 }
 
@@ -406,15 +426,11 @@ public sealed class ProviderBackedAgentKernel(
             }
 
             var output = string.Concat(outputSegments);
-            if (string.IsNullOrWhiteSpace(output))
+            // A turn that ran tools may legitimately end without closing text; only a turn that produced nothing is a failure.
+            if (string.IsNullOrWhiteSpace(output) && allToolResults.Count == 0)
             {
-                logger.LogWarning(
-                    "Provider {ProviderName} returned no stream content for session {SessionId}; returning placeholder response.",
-                    activeProviderName,
-                    request.Context.SessionId);
-                var placeholder = CreatePlaceholderResult(request, activeModel, $"Provider '{activeProviderName}' returned no content; using placeholder response.");
-                // Meter what the provider actually reported, not the synthetic placeholder estimate.
-                return placeholder with { Usage = AddUsage(totalUsage ?? placeholder.Usage, compactionUsage) };
+                throw new ProviderExecutionException(activeProviderName, activeModel, ProviderFailureKind.StreamFailed,
+                    $"Provider '{activeProviderName}' returned an empty response.");
             }
 
             var usage = totalUsage ?? new UsageSnapshot(
@@ -481,19 +497,6 @@ public sealed class ProviderBackedAgentKernel(
     /// </summary>
     internal Task<ProviderInvocationResult> ExecuteAsync(AgentFrameworkRequest request, CancellationToken cancellationToken)
         => ExecuteAsync(request, toolExecutionContext: null, availableTools: null, cancellationToken);
-
-    private static ProviderInvocationResult CreatePlaceholderResult(AgentFrameworkRequest request, string model, string summary)
-    {
-        var output = $"Session {request.Context.SessionId} turn {request.Context.TurnId}: placeholder response for '{request.Context.Prompt}' using model '{model}'.";
-        var usage = new UsageSnapshot(
-            InputTokens: request.Context.Prompt.Length,
-            OutputTokens: output.Length,
-            CachedInputTokens: 0,
-            TotalTokens: request.Context.Prompt.Length + output.Length,
-            EstimatedCostUsd: 0.0001m);
-
-        return new ProviderInvocationResult(output, usage, summary, null, null);
-    }
 
     private static ProviderExecutionException CreateMissingProviderException(
         string providerName,

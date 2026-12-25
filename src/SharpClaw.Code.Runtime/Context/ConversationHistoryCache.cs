@@ -15,6 +15,12 @@ internal static class ConversationHistoryCache
     private static readonly ConcurrentDictionary<string, CacheEntry> Cache = new(StringComparer.Ordinal);
     private static long accessCounter;
 
+    // A session ID may be restored into several independent stores in the same process.
+    internal static string Partition(string workspace, RuntimeHostContext? host, IReadOnlyDictionary<string, string>? metadata)
+        => System.Text.Json.JsonSerializer.Serialize(new[] { Path.GetFullPath(workspace), host?.TenantId,
+            host?.StorageRoot is { Length: > 0 } root ? Path.GetFullPath(root) : null,
+            (host?.SessionStoreKind ?? SessionStoreKind.FileSystem).ToString(), metadata?.GetValueOrDefault(Export.SessionBundleInstaller.GenerationKey) });
+
     internal static void Invalidate(string workspaceRoot, string sessionId)
     {
         Cache[CreateKey(workspaceRoot, sessionId)] = new CacheEntry(-1, [], Interlocked.Increment(ref accessCounter));
