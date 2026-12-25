@@ -85,9 +85,9 @@
     "test": "node --test test/*.test.cjs"
   },
   "devDependencies": {
-    "@types/node": "^26.6.6",
-    "@types/vscode": "^1.144.0",
-    "typescript": "^7.0.2"
+    "@types/node": "^26.6.12",
+    "@types/vscode": "~1.100.0",
+    "typescript": "^7.1.2"
   },
   "capabilities": {
     "untrustedWorkspaces": {
