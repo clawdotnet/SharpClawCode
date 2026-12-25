@@ -110,6 +110,10 @@ public sealed class PlanModeWorkflowTests
         result.Session.Metadata![SharpClawWorkflowMetadataKeys.PrimaryMode].Should().BeEquivalentTo(nameof(PrimaryMode.Plan));
     }
 
+    /// <summary>
+    /// Ensures a custom command with no explicit session or mode runs in the session selected by buffered editor
+    /// context, and inherits that session's mode, rather than the workspace's latest session.
+    /// </summary>
     [Fact]
     public async Task ExecuteCustomCommand_without_session_or_mode_should_run_in_the_editor_selected_session()
     {
