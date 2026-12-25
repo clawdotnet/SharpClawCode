@@ -100,9 +100,10 @@ public static class ConversationHistoryAssembler
                 assistantText = string.Concat(deltas.Select(d => d.Content));
             }
 
-            if (string.IsNullOrEmpty(assistantText))
+            if (string.IsNullOrWhiteSpace(assistantText))
             {
-                assistantText = string.Empty;
+                // Providers reject empty text blocks, and dropping the reply would leave two user messages in a row.
+                assistantText = "[The turn ended without a text reply.]";
             }
 
             messages.Add(new ChatMessage(

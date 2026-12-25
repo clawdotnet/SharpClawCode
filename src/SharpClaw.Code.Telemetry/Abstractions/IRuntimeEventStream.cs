@@ -13,7 +13,8 @@ public interface IRuntimeEventStream
     IReadOnlyList<RuntimeEventEnvelope> GetRecentEnvelopesSnapshot();
 
     /// <summary>
-    /// Streams event envelopes as they are published.
+    /// Replays retained envelopes in order and then streams new arrivals.
     /// </summary>
+    /// <exception cref="RuntimeEventStreamGapException">The subscriber fell behind the retention window.</exception>
     IAsyncEnumerable<RuntimeEventEnvelope> StreamAsync(CancellationToken cancellationToken);
 }

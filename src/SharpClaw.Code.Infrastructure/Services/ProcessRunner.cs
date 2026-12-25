@@ -13,6 +13,9 @@ public sealed class ProcessRunner(ISystemClock systemClock) : IProcessRunner
     public async Task<ProcessRunResult> RunAsync(ProcessRunRequest request, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(request.FileName);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(request.ExecutionTimeout ?? TimeSpan.FromMinutes(2));
+        var processToken = timeout.Token;
 
         var startInfo = new ProcessStartInfo
         {
@@ -44,66 +47,126 @@ public sealed class ProcessRunner(ISystemClock systemClock) : IProcessRunner
         var startedAtUtc = systemClock.UtcNow;
         process.Start();
 
-        var standardOutput = new System.Text.StringBuilder();
-        var standardError = new System.Text.StringBuilder();
-        using var readerCts = new CancellationTokenSource();
-        var standardOutputTask = PumpAsync(process.StandardOutput, standardOutput, readerCts.Token);
-        var standardErrorTask = PumpAsync(process.StandardError, standardError, readerCts.Token);
+        var standardOutput = new BoundedOutputReader(process.StandardOutput);
+        var standardError = new BoundedOutputReader(process.StandardError);
+        using var readerCancellation = CancellationTokenSource.CreateLinkedTokenSource(processToken);
+        var standardOutputTask = standardOutput.ReadToEndAsync(readerCancellation.Token);
+        var standardErrorTask = standardError.ReadToEndAsync(readerCancellation.Token);
         try
         {
-            await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
-
-            // A backgrounded child (e.g. `server &`) inherits the pipes and keeps them open after the shell exits.
-            // Drain what is available, but do not block the caller until that child exits.
+            await process.WaitForExitAsync(processToken).ConfigureAwait(false);
             try
             {
+                // A background grandchild can inherit the pipes and keep them open after the shell exits.
                 await Task.WhenAll(standardOutputTask, standardErrorTask)
-                    .WaitAsync(OutputDrainGracePeriod, cancellationToken)
+                    .WaitAsync(PostExitDrainGrace, processToken)
                     .ConfigureAwait(false);
             }
             catch (TimeoutException)
             {
-                readerCts.Cancel();
+                readerCancellation.Cancel();
+                await ObserveAsync(standardOutputTask, standardErrorTask).ConfigureAwait(false);
             }
 
             var completedAtUtc = systemClock.UtcNow;
-            return new ProcessRunResult(process.ExitCode, Snapshot(standardOutput), Snapshot(standardError), startedAtUtc, completedAtUtc);
+            return new ProcessRunResult(process.ExitCode, standardOutput.GetText(), standardError.GetText(), startedAtUtc, completedAtUtc);
         }
-        catch (OperationCanceledException)
+        catch (Exception exception)
         {
+            timeout.Cancel();
             TryKillProcessTree(process);
-            readerCts.Cancel();
+            await ObserveAsync(standardOutputTask, standardErrorTask).ConfigureAwait(false);
+            if (!cancellationToken.IsCancellationRequested && exception is OperationCanceledException)
+            {
+                throw new TimeoutException("Process exceeded its execution deadline.", exception);
+            }
             throw;
         }
     }
 
-    private static readonly TimeSpan OutputDrainGracePeriod = TimeSpan.FromSeconds(2);
+    /// <summary>Characters retained per output stream; output beyond this keeps its head and tail.</summary>
+    public const int MaxRetainedCharacters = 1024 * 1024;
 
-    private static async Task PumpAsync(StreamReader reader, System.Text.StringBuilder sink, CancellationToken cancellationToken)
+    private static readonly TimeSpan PostExitDrainGrace = TimeSpan.FromSeconds(2);
+
+    private static async Task ObserveAsync(Task first, Task second)
     {
-        var buffer = new char[4096];
-        try
-        {
-            int read;
-            while ((read = await reader.ReadAsync(buffer.AsMemory(), cancellationToken).ConfigureAwait(false)) > 0)
-            {
-                lock (sink)
-                {
-                    sink.Append(buffer, 0, read);
-                }
-            }
-        }
-        catch (Exception exception) when (exception is OperationCanceledException or ObjectDisposedException or IOException)
-        {
-            // Stopped draining: the caller takes whatever was captured so far.
-        }
+        try { await Task.WhenAll(first, second).ConfigureAwait(false); }
+        catch (Exception) { /* Observe both reader failures before disposing the process. */ }
     }
 
-    private static string Snapshot(System.Text.StringBuilder sink)
+    /// <summary>
+    /// Drains a process stream with bounded memory, keeping the first and last halves of the retained budget.
+    /// </summary>
+    private sealed class BoundedOutputReader(StreamReader reader)
     {
-        lock (sink)
+        private const int HalfBudget = MaxRetainedCharacters / 2;
+        private readonly System.Text.StringBuilder head = new();
+        private readonly char[] tail = new char[HalfBudget];
+        private int tailStart;
+        private int tailLength;
+        private long droppedCharacters;
+        private readonly object gate = new();
+
+        public async Task ReadToEndAsync(CancellationToken cancellationToken)
         {
-            return sink.ToString();
+            var buffer = new char[4096];
+            while (true)
+            {
+                var count = await reader.ReadAsync(buffer.AsMemory(), cancellationToken).ConfigureAwait(false);
+                if (count == 0) return;
+                lock (gate) Append(buffer.AsSpan(0, count));
+            }
+        }
+
+        public string GetText()
+        {
+            lock (gate)
+            {
+                if (tailLength == 0) return head.ToString();
+                var builder = new System.Text.StringBuilder(head.Length + tailLength + 96);
+                builder.Append(head);
+                if (droppedCharacters > 0)
+                {
+                    builder.Append($"\n[... {droppedCharacters} characters of output omitted ...]\n");
+                }
+
+                var firstSegment = Math.Min(tailLength, tail.Length - tailStart);
+                builder.Append(tail, tailStart, firstSegment);
+                builder.Append(tail, 0, tailLength - firstSegment);
+                return builder.ToString();
+            }
+        }
+
+        private void Append(ReadOnlySpan<char> chunk)
+        {
+            var headRoom = HalfBudget - head.Length;
+            if (headRoom > 0)
+            {
+                var taken = Math.Min(headRoom, chunk.Length);
+                head.Append(chunk[..taken]);
+                chunk = chunk[taken..];
+            }
+
+            if (chunk.IsEmpty) return;
+            if (chunk.Length >= tail.Length)
+            {
+                droppedCharacters += tailLength + (chunk.Length - tail.Length);
+                chunk[^tail.Length..].CopyTo(tail);
+                tailStart = 0;
+                tailLength = tail.Length;
+                return;
+            }
+
+            var overflow = Math.Max(0, tailLength + chunk.Length - tail.Length);
+            droppedCharacters += overflow;
+            tailStart = (tailStart + overflow) % tail.Length;
+            tailLength -= overflow;
+            var writeAt = (tailStart + tailLength) % tail.Length;
+            var firstSegment = Math.Min(chunk.Length, tail.Length - writeAt);
+            chunk[..firstSegment].CopyTo(tail.AsSpan(writeAt));
+            chunk[firstSegment..].CopyTo(tail);
+            tailLength += chunk.Length;
         }
     }
 

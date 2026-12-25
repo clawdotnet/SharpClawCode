@@ -47,6 +47,9 @@ public sealed class WorkspaceHttpServer(
         RuntimeCommandContext context,
         CancellationToken cancellationToken)
     {
+        var serverToken = Environment.GetEnvironmentVariable("SHARPCLAW_SERVER_TOKEN");
+        if (string.IsNullOrWhiteSpace(serverToken) || serverToken.Length < 32 || serverToken.Any(char.IsWhiteSpace))
+            throw new InvalidOperationException("Set SHARPCLAW_SERVER_TOKEN to a secret of at least 32 characters before starting the HTTP server.");
         var config = await sharpClawConfigService.GetConfigAsync(workspaceRoot, cancellationToken).ConfigureAwait(false);
         var effectiveHost = string.IsNullOrWhiteSpace(host) ? config.Document.Server?.Host ?? "127.0.0.1" : host!;
         var effectivePort = port is > 0 ? port.Value : config.Document.Server?.Port ?? 7345;
@@ -85,7 +88,7 @@ public sealed class WorkspaceHttpServer(
                 }
 
                 _ = Task.Run(
-                    () => HandleRequestAsync(httpContext, workspaceRoot, context, allowedHosts, allowedOrigins, cancellationToken),
+                    () => HandleRequestAsync(httpContext, workspaceRoot, context, serverToken, allowedHosts, allowedOrigins, cancellationToken),
                     CancellationToken.None);
             }
         }
@@ -113,6 +116,7 @@ public sealed class WorkspaceHttpServer(
         HttpListenerContext httpContext,
         string workspaceRoot,
         RuntimeCommandContext defaultContext,
+        string serverToken,
         IReadOnlySet<string> allowedHosts,
         IReadOnlySet<string> allowedOrigins,
         CancellationToken cancellationToken)
@@ -137,6 +141,15 @@ public sealed class WorkspaceHttpServer(
                 return;
             }
 
+            // Every endpoint shares the host credential.
+            if (!HasValidServerToken(request, serverToken))
+            {
+                statusCode = 401;
+                await WriteJsonAsync(response, 401, new ErrorEnvelope("A valid server bearer token is required."), cancellationToken).ConfigureAwait(false);
+                requestSucceeded = true;
+                return;
+            }
+
             if (request.HasEntityBody
                 && request.ContentLength64 != 0
                 && !IsJsonContentType(request.ContentType))
@@ -147,14 +160,21 @@ public sealed class WorkspaceHttpServer(
                 return;
             }
 
-            var requestHostContext = ResolveRequestHostContext(request, defaultContext.HostContext, tenantOverride: null);
+            // Identity and storage routing belong to the host or an authenticated principal, never to plain headers or JSON.
+            var requestHostContext = defaultContext.HostContext;
             var approvalAuthStatus = await approvalIdentityService.GetStatusAsync(workspaceRoot, cancellationToken).ConfigureAwait(false);
             var approvalPrincipal = await approvalIdentityService
                 .ResolveAsync(workspaceRoot, CreateApprovalIdentityRequest(request), requestHostContext, cancellationToken)
                 .ConfigureAwait(false);
             if (!string.IsNullOrWhiteSpace(approvalPrincipal?.TenantId))
             {
-                // An authenticated principal is bound to its tenant; never let a header pick another one.
+                if (!string.IsNullOrWhiteSpace(requestHostContext?.TenantId)
+                    && !string.Equals(requestHostContext.TenantId, approvalPrincipal.TenantId, StringComparison.Ordinal))
+                {
+                    throw new BadRequestException("The authenticated principal's tenant does not match this server's tenant.", 403);
+                }
+
+                // A server without a tenant of its own serves each authenticated principal from that principal's tenant.
                 requestHostContext = (requestHostContext ?? CreateDefaultHostContext()) with { TenantId = approvalPrincipal.TenantId, IsEmbeddedHost = true };
             }
 
@@ -355,11 +375,11 @@ public sealed class WorkspaceHttpServer(
             throw new BadRequestException("The 'prompt' field is required.");
         }
 
-        if (!string.IsNullOrWhiteSpace(approvalPrincipal?.TenantId)
-            && !string.IsNullOrWhiteSpace(payload.TenantId)
-            && !string.Equals(payload.TenantId, approvalPrincipal.TenantId, StringComparison.Ordinal))
+        // The request cannot choose its tenant; refuse a mismatch rather than silently running it under another one.
+        if (!string.IsNullOrWhiteSpace(payload.TenantId)
+            && !string.Equals(payload.TenantId, defaultContext.HostContext?.TenantId, StringComparison.Ordinal))
         {
-            throw new BadRequestException("The requested tenant does not match the authenticated principal.", 403);
+            throw new BadRequestException("The requested tenant does not match the tenant this request is served under.", 403);
         }
 
         var commandContext = new RuntimeCommandContext(
@@ -367,13 +387,12 @@ public sealed class WorkspaceHttpServer(
             Model: payload.Model ?? defaultContext.Model,
             PermissionMode: ClampPermissionMode(payload.PermissionMode, defaultContext.PermissionMode),
             OutputFormat: payload.OutputFormat ?? OutputFormat.Json,
-            PrimaryMode: payload.PrimaryMode ?? defaultContext.PrimaryMode,
+            PrimaryMode: defaultContext.PrimaryMode is PrimaryMode.Plan or PrimaryMode.Research
+                ? defaultContext.PrimaryMode : payload.PrimaryMode ?? defaultContext.PrimaryMode,
             SessionId: payload.SessionId ?? defaultContext.SessionId,
             AgentId: payload.AgentId ?? defaultContext.AgentId,
             IsInteractive: false,
-            HostContext: string.IsNullOrWhiteSpace(approvalPrincipal?.TenantId)
-                ? ResolveRequestHostContext(request, defaultContext.HostContext, payload.TenantId)
-                : defaultContext.HostContext);
+            HostContext: defaultContext.HostContext);
 
         TurnExecutionResult result;
         using (hostContextAccessor.BeginScope(commandContext.HostContext))
@@ -503,18 +522,26 @@ public sealed class WorkspaceHttpServer(
         await writer.WriteLineAsync().ConfigureAwait(false);
         await writer.FlushAsync(cancellationToken).ConfigureAwait(false);
 
-        await foreach (var envelope in runtimeEventStream.StreamAsync(cancellationToken).ConfigureAwait(false))
+        try
         {
-            if (!ShouldIncludeEnvelope(envelope, workspaceRoot, hostContext))
+            await foreach (var envelope in runtimeEventStream.StreamAsync(cancellationToken).ConfigureAwait(false))
             {
-                continue;
-            }
+                if (!ShouldIncludeEnvelope(envelope, workspaceRoot, hostContext))
+                {
+                    continue;
+                }
 
-            await WriteSseAsync(
-                    writer,
-                    "runtime-envelope",
-                    JsonSerializer.Serialize(envelope, ProtocolJsonContext.Default.RuntimeEventEnvelope))
-                .ConfigureAwait(false);
+                await WriteSseAsync(
+                        writer,
+                        "runtime-envelope",
+                        JsonSerializer.Serialize(envelope, ProtocolJsonContext.Default.RuntimeEventEnvelope))
+                    .ConfigureAwait(false);
+                await writer.FlushAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch (RuntimeEventStreamGapException exception)
+        {
+            await WriteSseAsync(writer, "gap", JsonSerializer.Serialize(new { message = exception.Message }, ServerJsonOptions)).ConfigureAwait(false);
             await writer.FlushAsync(cancellationToken).ConfigureAwait(false);
         }
 
@@ -662,37 +689,6 @@ public sealed class WorkspaceHttpServer(
             WorkspaceRoot: workspaceRoot,
             SessionId: request.QueryString["sessionId"]);
 
-    private static RuntimeHostContext? ResolveRequestHostContext(
-        HttpListenerRequest request,
-        RuntimeHostContext? fallback,
-        string? tenantOverride)
-    {
-        var hostId = HeaderOrDefault(request, "X-SharpClaw-Host-Id", fallback?.HostId);
-        var tenantId = string.IsNullOrWhiteSpace(tenantOverride)
-            ? HeaderOrDefault(request, "X-SharpClaw-Tenant-Id", fallback?.TenantId)
-            : tenantOverride;
-        // Storage root and session store are server configuration; HTTP callers must not be able to redirect
-        // persistence to arbitrary directories, so request headers for them are ignored.
-        var storageRoot = fallback?.StorageRoot;
-        var sessionStoreKind = fallback?.SessionStoreKind ?? SessionStoreKind.FileSystem;
-        var isEmbeddedHost = fallback?.IsEmbeddedHost ?? false;
-
-        if (string.IsNullOrWhiteSpace(hostId)
-            && string.IsNullOrWhiteSpace(tenantId)
-            && string.IsNullOrWhiteSpace(storageRoot)
-            && fallback is null)
-        {
-            return null;
-        }
-
-        return new RuntimeHostContext(
-            HostId: string.IsNullOrWhiteSpace(hostId) ? "workspace-http-server" : hostId!,
-            TenantId: string.IsNullOrWhiteSpace(tenantId) ? null : tenantId,
-            StorageRoot: string.IsNullOrWhiteSpace(storageRoot) ? null : storageRoot,
-            SessionStoreKind: sessionStoreKind,
-            IsEmbeddedHost: isEmbeddedHost || !string.IsNullOrWhiteSpace(storageRoot) || !string.IsNullOrWhiteSpace(tenantId));
-    }
-
     private static bool IsAdminPath(string path)
         => path.StartsWith("/v1/admin/", StringComparison.Ordinal);
 
@@ -714,16 +710,8 @@ public sealed class WorkspaceHttpServer(
             return false;
         }
 
-        if (string.IsNullOrWhiteSpace(hostContext?.TenantId))
-        {
-            return true;
-        }
-
-        return string.Equals(envelope.TenantId, hostContext.TenantId, StringComparison.Ordinal);
+        return string.Equals(envelope.TenantId, hostContext?.TenantId, StringComparison.Ordinal);
     }
-
-    private static string? HeaderOrDefault(HttpListenerRequest request, string headerName, string? fallback)
-        => string.IsNullOrWhiteSpace(request.Headers[headerName]) ? fallback : request.Headers[headerName];
 
     private static TEnum? TryParseEnum<TEnum>(string? value)
         where TEnum : struct, Enum
@@ -811,6 +799,16 @@ public sealed class WorkspaceHttpServer(
         return hosts;
     }
 
+    private static bool HasValidServerToken(HttpListenerRequest request, string serverToken)
+    {
+        var supplied = request.Headers["X-SharpClaw-Server-Token"] is { } hostToken
+            ? "Bearer " + hostToken
+            : request.Headers["Authorization"];
+        return supplied is not null
+            && System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(
+                Encoding.UTF8.GetBytes(supplied), Encoding.UTF8.GetBytes("Bearer " + serverToken));
+    }
+
     private static bool IsAllowedHostHeader(HttpListenerRequest request, IReadOnlySet<string> allowedHosts)
     {
         var hostHeader = request.Headers["Host"];
@@ -819,7 +817,11 @@ public sealed class WorkspaceHttpServer(
             return false;
         }
 
-        return allowedHosts.Contains(hostUri.Host.Trim('[', ']')) || IsLoopbackHost(hostUri.Host);
+        // An IP literal cannot be rebound by DNS, so the address this connection arrived on is also accepted.
+        var hostName = hostUri.Host.Trim('[', ']');
+        return allowedHosts.Contains(hostName)
+            || IsLoopbackHost(hostName)
+            || (IPAddress.TryParse(hostName, out var address) && address.Equals(request.LocalEndPoint.Address));
     }
 
     private static IReadOnlySet<string> BuildAllowedOrigins(string bindHost, int port, string? publicBaseUrl)

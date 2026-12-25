@@ -172,6 +172,43 @@ public sealed class ResilienceTests
         mock.CallCount.Should().Be(2, "probe attempt must reach the inner provider");
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Cancelled_or_abandoned_probe_lets_the_next_request_probe(bool cancel)
+    {
+        var mock = new CountingMockProvider();
+        mock.Behaviors.Enqueue(() => throw new HttpRequestException("initial failure"));
+        mock.Behaviors.Enqueue(() => Task.FromResult(new ProviderStreamHandle(FakeRequest, cancel ? NeverCompletes() : SingleEvent())));
+        mock.Behaviors.Enqueue(() => Task.FromResult(new ProviderStreamHandle(FakeRequest, SingleEvent())));
+        var decorator = BuildDecorator(mock, new ProviderResilienceOptions
+        {
+            MaxRetries = 0,
+            RequestTimeout = TimeSpan.FromMinutes(5),
+            CircuitBreakerFailureThreshold = 1,
+            CircuitBreakerBreakDuration = TimeSpan.Zero,
+        });
+        await FluentActions.Awaiting(async () => await DrainAsync((await decorator.StartStreamAsync(FakeRequest, CancellationToken.None)).Events))
+            .Should().ThrowAsync<ProviderExecutionException>();
+
+        using var caller = new CancellationTokenSource();
+        var probe = await decorator.StartStreamAsync(FakeRequest, caller.Token);
+        await FluentActions.Awaiting(() => decorator.StartStreamAsync(FakeRequest, CancellationToken.None))
+            .Should().ThrowAsync<ProviderExecutionException>("only one probe may run at a time");
+        if (cancel)
+        {
+            caller.CancelAfter(TimeSpan.FromMilliseconds(50));
+            await FluentActions.Awaiting(() => DrainAsync(probe.Events)).Should().ThrowAsync<OperationCanceledException>();
+        }
+        else
+        {
+            await foreach (var _ in probe.Events) break;
+        }
+
+        var next = await decorator.StartStreamAsync(FakeRequest, CancellationToken.None);
+        (await CollectAsync(next.Events)).Should().ContainSingle(item => item.Kind == "completed");
+    }
+
     [Fact]
     public async Task Retries_when_stream_fails_before_first_event()
     {
@@ -267,6 +304,27 @@ public sealed class ResilienceTests
         var exception = await act.Should().ThrowAsync<ProviderExecutionException>();
         exception.Which.Message.Should().Contain("after 2 attempt(s)");
         mock.CallCount.Should().Be(2);
+    }
+
+    [Fact]
+    public async Task Failed_events_open_the_circuit_instead_of_resetting_it()
+    {
+        async IAsyncEnumerable<ProviderEvent> Failure()
+        {
+            await Task.Yield();
+            yield return CreateEvent("failed") with { IsTerminal = true, Content = "HTTP 429 TooManyRequests" };
+        }
+        var mock = new CountingMockProvider();
+        mock.Behaviors.Enqueue(() => Task.FromResult(new ProviderStreamHandle(FakeRequest, Failure())));
+        var decorator = BuildDecorator(mock, new ProviderResilienceOptions
+        {
+            MaxRetries = 0, CircuitBreakerFailureThreshold = 1,
+            CircuitBreakerBreakDuration = TimeSpan.FromMinutes(1), RequestTimeout = TimeSpan.FromSeconds(5),
+        });
+        var handle = await decorator.StartStreamAsync(FakeRequest, CancellationToken.None);
+        (await CollectAsync(handle.Events)).Should().ContainSingle().Which.Kind.Should().Be("failed", "callers classify the original failed event");
+        await FluentActions.Awaiting(() => decorator.StartStreamAsync(FakeRequest, CancellationToken.None)).Should().ThrowAsync<ProviderExecutionException>().WithMessage("*Circuit breaker*");
+        mock.CallCount.Should().Be(1);
     }
 
     [Fact]

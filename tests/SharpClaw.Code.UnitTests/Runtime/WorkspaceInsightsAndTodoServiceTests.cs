@@ -144,6 +144,50 @@ public sealed class WorkspaceInsightsAndTodoServiceTests : IDisposable
         todo.Title.Should().Be("Added mid-turn");
     }
 
+    /// <summary>
+    /// Verifies the plan-mode todo sync waits for an edit in progress instead of overwriting it.
+    /// </summary>
+    [Fact]
+    public async Task Plan_todo_sync_should_not_lose_a_concurrent_todo_edit()
+    {
+        var workspaceRoot = Path.Combine(Path.GetTempPath(), "sharpclaw-todo-sync", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(workspaceRoot);
+        var fileSystem = new LocalFileSystem();
+        var pathService = new PathService();
+        var clock = new FixedClock(DateTimeOffset.Parse("2026-04-13T18:00:00Z"));
+        var resolver = TestRuntimeStorageResolver.Create(workspaceRoot, pathService);
+        var sessionStore = new FileSessionStore(fileSystem, resolver);
+        var todoService = new TodoService(sessionStore, new NdjsonEventStore(fileSystem, resolver), fileSystem, pathService, resolver, clock);
+        var session = new ConversationSession(
+            "session-plan", "Plan", SessionLifecycleState.Active, PermissionMode.WorkspaceWrite, OutputFormat.Json,
+            workspaceRoot, workspaceRoot, clock.UtcNow, clock.UtcNow, "turn-running", null,
+            new Dictionary<string, string>(StringComparer.Ordinal));
+        await sessionStore.SaveAsync(workspaceRoot, session, CancellationToken.None);
+
+        var coordinator = new SharpClaw.Code.Sessions.Concurrency.SessionUpdateCoordinator(fileSystem, resolver);
+        var plans = new PlanWorkflowService(todoService, sessionStore, fileSystem, pathService, resolver, clock);
+        Task sync = null!;
+        await coordinator.RunAsync(workspaceRoot, session.Id, async ct =>
+        {
+            // Started without this scope's context, as a turn on another thread would be.
+            using (ExecutionContext.SuppressFlow())
+            {
+                sync = Task.Run(() => plans.MaterializeAsync(workspaceRoot, session.Id, "plan it",
+                    """{"summary":"s","assumptions":[],"risks":[],"nextAction":"n","tasks":[{"id":"PLAN-1","title":"Planned","status":"open"}]}""",
+                    CancellationToken.None));
+            }
+
+            await Task.WhenAny(sync, Task.Delay(2000, ct));
+            sync.IsCompleted.Should().BeFalse("the sync must wait for the edit that holds the snapshot lock");
+            return await todoService.AddAsync(workspaceRoot, TodoScope.Session, "Mine", session.Id, null, ct);
+        }, CancellationToken.None);
+        await sync;
+
+        var snapshot = await todoService.GetSnapshotAsync(workspaceRoot, session.Id, CancellationToken.None);
+        snapshot.SessionTodos.Select(todo => todo.Title).Should().BeEquivalentTo("Mine", "PLAN-1: Planned");
+        Directory.Delete(workspaceRoot, recursive: true);
+    }
+
     private sealed class FixedClock(DateTimeOffset utcNow) : SharpClaw.Code.Infrastructure.Abstractions.ISystemClock
     {
         public DateTimeOffset UtcNow { get; } = utcNow;

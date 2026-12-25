@@ -4,6 +4,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using SharpClaw.Code.Infrastructure.Abstractions;
 using SharpClaw.Code.Protocol.Models;
+using SharpClaw.Code.Protocol.Events;
 using SharpClaw.Code.Sessions.Abstractions;
 
 namespace SharpClaw.Code.Sessions.Storage;
@@ -24,7 +25,37 @@ public sealed class SqliteSessionStore(
         await using var connection = await SqliteSessionStoreDatabase
             .OpenConnectionAsync(fileSystem, storagePathResolver, workspacePath, cancellationToken)
             .ConfigureAwait(false);
+        await WriteSessionAsync(connection, null, session, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Commits a restored snapshot and its complete ordered event history in one transaction.</summary>
+    public async Task RestoreAsync(string workspacePath, ConversationSession session, IReadOnlyList<RuntimeEvent> events,
+        bool replaceExisting, CancellationToken cancellationToken)
+    {
+        await using var connection = await SqliteSessionStoreDatabase.OpenConnectionAsync(
+            fileSystem, storagePathResolver, workspacePath, cancellationToken).ConfigureAwait(false);
+        using var transaction = connection.BeginTransaction(deferred: false);
         await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.Parameters.AddWithValue("$sessionId", session.Id);
+        command.CommandText = "SELECT COUNT(*) FROM sessions WHERE session_id = $sessionId";
+        if (!replaceExisting && (long)(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))! != 0)
+            throw new InvalidOperationException($"Session '{session.Id}' already exists.");
+
+        command.CommandText = "DELETE FROM runtime_events WHERE session_id = $sessionId";
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        await WriteSessionAsync(connection, transaction, session, cancellationToken).ConfigureAwait(false);
+        foreach (var item in events)
+            await SqliteEventStore.InsertAsync(connection, transaction, session.Id, item, cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        transaction.Commit();
+    }
+
+    private static async Task WriteSessionAsync(SqliteConnection connection, SqliteTransaction? transaction,
+        ConversationSession session, CancellationToken cancellationToken)
+    {
+        await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
         command.CommandText = """
             INSERT INTO sessions(session_id, updated_at_utc, payload_json)
             VALUES ($sessionId, $updatedAtUtc, $payloadJson)

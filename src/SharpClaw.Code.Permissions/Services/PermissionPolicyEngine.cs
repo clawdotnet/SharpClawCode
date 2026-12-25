@@ -13,7 +13,8 @@ public sealed class PermissionPolicyEngine(
     IEnumerable<IPermissionRule> rules,
     IApprovalService approvalService,
     ISessionApprovalMemory sessionApprovalMemory,
-    IAutoApprovalBudgetTracker autoApprovalBudgetTracker) : IPermissionPolicyEngine
+    IAutoApprovalBudgetTracker autoApprovalBudgetTracker,
+    IApprovalPrincipalAccessor? approvalPrincipalAccessor = null) : IPermissionPolicyEngine
 {
     private readonly IPermissionRule[] orderedRules = rules.ToArray();
 
@@ -26,7 +27,16 @@ public sealed class PermissionPolicyEngine(
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(context);
 
-        // Evaluate every rule so that a later Deny always beats an earlier RequireApproval.
+        if (!Enum.IsDefined(context.PermissionMode) || !Enum.IsDefined(context.PrimaryMode))
+            return CreateDecision(request.ApprovalScope, context.PermissionMode, false, "Unknown runtime permission or workflow mode.");
+
+        // A rule may tighten policy, but cannot bypass a mode: approval never unlocks what read-only blocks.
+        if (TryGetModeHardDenial(request, context) is { } modeDenial)
+        {
+            return modeDenial;
+        }
+
+        // Evaluate every rule so that a later Deny always beats an earlier RequireApproval or Allow.
         PermissionRuleResult? pendingApproval = null;
         foreach (var rule in orderedRules)
         {
@@ -36,11 +46,6 @@ public sealed class PermissionPolicyEngine(
                 case PermissionRuleOutcome.Abstain:
                     continue;
                 case PermissionRuleOutcome.Allow:
-                    if (pendingApproval is null)
-                    {
-                        return CreateDecision(request.ApprovalScope, context.PermissionMode, true, result.Reason);
-                    }
-
                     continue;
                 case PermissionRuleOutcome.Deny:
                     return CreateDecision(request.ApprovalScope, context.PermissionMode, false, result.Reason);
@@ -54,14 +59,18 @@ public sealed class PermissionPolicyEngine(
 
         if (pendingApproval is not null)
         {
-            // A rule asking for approval must never make a request more permissive than the mode alone would be:
-            // if the permission mode blocks the request outright, approval cannot unlock it.
-            if (TryGetModeHardDenial(request, context) is { } modeDenial)
-            {
-                return modeDenial;
-            }
-
             return await ResolveApprovalAsync(request, context, pendingApproval, cancellationToken).ConfigureAwait(false);
+        }
+
+        // Workspace-write mode exists to allow workspace edits, so file mutations are settled by the mode below
+        // (which also keeps unattended runs working). Every other approval-flagged tool must be approved.
+        var modeAllowsFileWrites = context.PermissionMode == PermissionMode.WorkspaceWrite
+            && request.ApprovalScope == ApprovalScope.FileSystemWrite;
+        if (request.RequiresApproval && !modeAllowsFileWrites && context.PermissionMode != PermissionMode.DangerFullAccess)
+        {
+            return await ResolveApprovalAsync(request, context,
+                PermissionRuleResult.RequireApproval(request.ApprovalScope == ApprovalScope.PromptOutsideWorkspaceRead
+                    ? "Reading a file outside the workspace for prompt context requires approval." : "The tool requires approval.", canRememberApproval: true), cancellationToken).ConfigureAwait(false);
         }
 
         return await EvaluateByModeAsync(request, context, cancellationToken).ConfigureAwait(false);
@@ -125,7 +134,7 @@ public sealed class PermissionPolicyEngine(
                     => await ResolveApprovalAsync(
                         request,
                         context,
-                        PermissionRuleResult.RequireApproval("Workspace-write mode requires approval for elevated operations."),
+                        PermissionRuleResult.RequireApproval("Workspace-write mode requires approval for elevated operations.", canRememberApproval: true),
                         cancellationToken).ConfigureAwait(false),
                 _ => CreateDecision(request.ApprovalScope, context.PermissionMode, false, "The requested approval scope is not supported.")
             },
@@ -172,7 +181,10 @@ public sealed class PermissionPolicyEngine(
     {
         var approvalKey = CreateApprovalKey(request, context);
         var approvalMemorySessionId = GetApprovalMemorySessionId(context);
-        if (ruleResult.CanRememberApproval && sessionApprovalMemory.TryGet(approvalMemorySessionId, approvalKey) is { } rememberedEntry && rememberedEntry.Decision.Approved)
+        var authenticatedHost = approvalPrincipalAccessor?.CurrentStatus is { Mode: not ApprovalAuthMode.Disabled };
+        if (!authenticatedHost && !string.IsNullOrWhiteSpace(approvalMemorySessionId)
+            && ruleResult.CanRememberApproval && sessionApprovalMemory.TryGet(approvalMemorySessionId, approvalKey) is { } rememberedEntry && rememberedEntry.Decision.Approved
+            && (rememberedEntry.Decision.ExpiresAtUtc is null || rememberedEntry.Decision.ExpiresAtUtc > DateTimeOffset.UtcNow))
         {
             return CreateDecision(
                 request.ApprovalScope,
@@ -181,7 +193,10 @@ public sealed class PermissionPolicyEngine(
                 $"Reused remembered approval for '{request.ToolName}'.");
         }
 
-        if (ruleResult.AllowAutoApproval && TryResolveAutoApproval(request, context, out var autoApprovedDecision))
+        if (!authenticatedHost
+            && ruleResult.AllowAutoApproval
+            && ruleResult.CanRememberApproval
+            && TryResolveAutoApproval(request, context, out var autoApprovedDecision))
         {
             return autoApprovedDecision;
         }
@@ -189,12 +204,12 @@ public sealed class PermissionPolicyEngine(
         var approvalRequest = new ApprovalRequest(
             Scope: request.ApprovalScope,
             ToolName: request.ToolName,
-            Prompt: ruleResult.Reason ?? $"Approval is required for '{request.ToolName}'.",
+            Prompt: $"{ruleResult.Reason ?? $"Approval is required for '{request.ToolName}'."}\nTool: {request.ToolName}\nDirectory: {request.WorkingDirectory ?? context.WorkingDirectory}\nArguments: {request.ArgumentsJson}",
             RequestedBy: "permission-policy-engine",
             CanRememberDecision: ruleResult.CanRememberApproval);
 
         var approvalDecision = await approvalService.RequestApprovalAsync(approvalRequest, context, cancellationToken).ConfigureAwait(false);
-        if (approvalDecision.Approved && ruleResult.CanRememberApproval && approvalDecision.RememberForSession)
+        if (!authenticatedHost && !string.IsNullOrWhiteSpace(approvalMemorySessionId) && approvalDecision.Approved && ruleResult.CanRememberApproval && approvalDecision.RememberForSession)
         {
             sessionApprovalMemory.Store(approvalMemorySessionId, approvalKey, new ApprovalMemoryEntry(approvalDecision));
         }
@@ -281,7 +296,8 @@ public sealed class PermissionPolicyEngine(
             request.WorkingDirectory ?? string.Empty,
             context.ToolOriginatingPluginId ?? string.Empty,
             trustSegment,
-            pathSegment);
+            pathSegment,
+            request.ArgumentsJson);
     }
 
     private static string GetApprovalMemorySessionId(PermissionEvaluationContext context)

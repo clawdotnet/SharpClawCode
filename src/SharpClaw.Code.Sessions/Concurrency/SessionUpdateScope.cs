@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using SharpClaw.Code.Infrastructure.Abstractions;
@@ -18,13 +20,21 @@ namespace SharpClaw.Code.Sessions.Concurrency;
 /// Out-of-turn writers run inside <see cref="RunAsync{T}"/>, which holds a short per-session snapshot lock and
 /// records each metadata key (and the title) they change in a per-session overlay as
 /// <c>{ start value, latest value }</c>. Every other save goes through <see cref="ConcurrencySafeSessionStore"/>, which takes
-/// the same lock and, for each overlay key, replaces a value that still equals the start value (a stale copy)
-/// with the latest value, while keeping values the saver changed deliberately. The turn resets the overlay when it
+/// the same lock and, for each overlay key, replaces a value that still equals the start value or any value a later
+/// edit superseded (a stale copy) with the latest value, while keeping values the saver changed deliberately. The turn resets the overlay when it
 /// starts and ends.
+/// </para>
+/// <para>
+/// The overlay and the snapshot are separate files, so overlay changes are written as pending before the snapshot
+/// that contains them. The next save compares them with the stored snapshot and keeps or discards them. An
+/// interruption between the two writes therefore leaves an edit either fully saved and protected, or not made.
 /// </para>
 /// </remarks>
 public static class SessionUpdateScope
 {
+    /// <summary>Name of the per-session overlay file. It only matters to this host and is never exported.</summary>
+    public const string OverlayFileName = ".metadata-overlay.json";
+
     /// <summary>Overlay key used for the session title.</summary>
     internal const string TitleKey = "@title";
 
@@ -109,12 +119,13 @@ public static class SessionUpdateScope
     }
 
     internal static string GetLockPath(IRuntimeStoragePathResolver resolver, string workspacePath, string sessionId)
-        => Path.Combine(resolver.GetSessionRoot(workspacePath, sessionId), ".snapshot.lock");
+        // Kept beside the turn lock, outside the session directory: a bundle import replaces that whole directory.
+        => resolver.GetSessionTurnLockPath(workspacePath, sessionId) + ".snapshot";
 
     internal static string GetOverlayPath(IRuntimeStoragePathResolver resolver, string workspacePath, string sessionId)
-        => Path.Combine(resolver.GetSessionRoot(workspacePath, sessionId), ".metadata-overlay.json");
+        => Path.Combine(resolver.GetSessionRoot(workspacePath, sessionId), OverlayFileName);
 
-    internal static async Task<Dictionary<string, SessionOverlayEntry>> ReadOverlayAsync(
+    internal static async Task<SessionOverlayDocument> ReadOverlayAsync(
         IFileSystem fileSystem,
         IRuntimeStoragePathResolver resolver,
         string workspacePath,
@@ -126,20 +137,18 @@ public static class SessionUpdateScope
             .ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(content))
         {
-            return new Dictionary<string, SessionOverlayEntry>(StringComparer.Ordinal);
+            return new SessionOverlayDocument(null, null);
         }
 
         try
         {
-            var parsed = JsonSerializer.Deserialize(content, SessionOverlayJsonContext.Default.DictionaryStringSessionOverlayEntry);
-            return parsed is null
-                ? new Dictionary<string, SessionOverlayEntry>(StringComparer.Ordinal)
-                : new Dictionary<string, SessionOverlayEntry>(parsed, StringComparer.Ordinal);
+            return JsonSerializer.Deserialize(content, SessionOverlayJsonContext.Default.SessionOverlayDocument)
+                ?? new SessionOverlayDocument(null, null);
         }
         catch (JsonException)
         {
             // A corrupt overlay only loses concurrent-edit protection; never block saves because of it.
-            return new Dictionary<string, SessionOverlayEntry>(StringComparer.Ordinal);
+            return new SessionOverlayDocument(null, null);
         }
     }
 
@@ -148,11 +157,11 @@ public static class SessionUpdateScope
         IRuntimeStoragePathResolver resolver,
         string workspacePath,
         string sessionId,
-        Dictionary<string, SessionOverlayEntry> overlay,
+        SessionOverlayDocument overlay,
         CancellationToken cancellationToken)
         => fileSystem.WriteAllTextAsync(
             GetOverlayPath(resolver, workspacePath, sessionId),
-            JsonSerializer.Serialize(overlay, SessionOverlayJsonContext.Default.DictionaryStringSessionOverlayEntry),
+            JsonSerializer.Serialize(overlay, SessionOverlayJsonContext.Default.SessionOverlayDocument),
             cancellationToken);
 
     internal static string? ReadValue(ConversationSession session, string key)
@@ -183,8 +192,39 @@ public static class SessionUpdateScope
 /// </summary>
 /// <param name="Start">Value before the first concurrent edit.</param>
 /// <param name="Value">Latest intended value.</param>
-public sealed record SessionOverlayEntry(string? Start, string? Value);
+/// <param name="Superseded">Fingerprints of the values between the two: a copy read between two edits is stale too.</param>
+public sealed record SessionOverlayEntry(string? Start, string? Value, IReadOnlyList<string>? Superseded = null)
+{
+    /// <summary>Records <paramref name="next"/> as the latest value and the current one as superseded.</summary>
+    internal SessionOverlayEntry Advance(string? next)
+    {
+        var superseded = (Superseded ?? [])
+            .Append(Fingerprint(Value))
+            .Where(item => item != Fingerprint(next))
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+        return new SessionOverlayEntry(Start, next, superseded);
+    }
 
-[JsonSerializable(typeof(Dictionary<string, SessionOverlayEntry>))]
+    /// <summary>Whether <paramref name="value"/> was read before the latest edit.</summary>
+    internal bool IsStale(string? value)
+        => !string.Equals(value, Value, StringComparison.Ordinal)
+            && (string.Equals(value, Start, StringComparison.Ordinal) || Superseded?.Contains(Fingerprint(value)) == true);
+
+    // Values can be whole todo lists, so only their hashes are kept.
+    private static string Fingerprint(string? value)
+        => value is null ? "absent" : Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
+}
+
+/// <summary>The stored overlay: settled entries, plus the changes of a save that may not have reached the snapshot.</summary>
+/// <param name="Entries">Entries whose values are known to have been saved.</param>
+/// <param name="Pending">
+/// Changes written just before a snapshot save. Each one counts only if the stored snapshot has its value.
+/// </param>
+internal sealed record SessionOverlayDocument(
+    Dictionary<string, SessionOverlayEntry>? Entries,
+    Dictionary<string, SessionOverlayEntry>? Pending);
+
+[JsonSerializable(typeof(SessionOverlayDocument))]
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
 internal sealed partial class SessionOverlayJsonContext : JsonSerializerContext;

@@ -46,7 +46,7 @@ Built-ins are registered as **`ISharpClawTool`** singletons; some also expose th
 ### Web fetch safety
 
 `web_fetch` only contacts public unicast addresses. Loopback, private (RFC 1918), carrier-grade NAT, link-local
-(including the `169.254.169.254` cloud metadata endpoint), unique-local IPv6 and multicast targets are refused. The
+(including the `169.254.169.254` cloud metadata endpoint), unique-local IPv6, documentation, IPv4-embedding IPv6 transition and multicast targets are refused. The
 check runs when each connection opens and connects to the vetted address, so redirects and DNS rebinding cannot
 bypass it. Only `http`/`https` URLs are accepted, and response bodies are truncated after 5 MB.
 

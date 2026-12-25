@@ -3,7 +3,6 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using SharpClaw.Code.Web.Abstractions;
 using SharpClaw.Code.Web.Configuration;
-using SharpClaw.Code.Web.Fetch;
 using SharpClaw.Code.Web.Services;
 
 namespace SharpClaw.Code.Web;
@@ -50,7 +49,7 @@ public static class WebServiceCollectionExtensions
         services.AddOptions<WebFetchOptions>();
         services.AddHttpClient<IWebFetchService, WebFetchService>()
             .ConfigureHttpClient(client => client.Timeout = TimeSpan.FromSeconds(60))
-            .ConfigurePrimaryHttpMessageHandler(serviceProvider => WebFetchNetworkPolicy.CreateHandler(
+            .ConfigurePrimaryHttpMessageHandler(serviceProvider => PublicNetwork.CreateHandler(
                 serviceProvider.GetRequiredService<IOptions<WebFetchOptions>>().Value.AllowPrivateNetworkAccess));
         return services;
     }

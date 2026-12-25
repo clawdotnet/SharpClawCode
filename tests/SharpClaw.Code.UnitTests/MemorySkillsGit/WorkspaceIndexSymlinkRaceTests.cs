@@ -1,5 +1,8 @@
 using FluentAssertions;
+using SharpClaw.Code.Infrastructure.Abstractions;
+using SharpClaw.Code.Infrastructure.Services;
 using SharpClaw.Code.Memory.Services;
+using SharpClaw.Code.UnitTests.Support;
 
 namespace SharpClaw.Code.UnitTests.MemorySkillsGit;
 
@@ -99,22 +102,73 @@ public sealed class WorkspaceIndexSymlinkRaceTests : IDisposable
         content.Should().BeNull();
     }
 
+    [Fact]
+    public async Task Refresh_should_not_index_a_file_swapped_right_after_its_path_check()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var file = Path.Combine(workspace, "src", "notes.md");
+        await File.WriteAllTextAsync(file, "inside");
+        await File.WriteAllTextAsync(Path.Combine(workspace, "src", "kept.md"), "kept");
+        var pathService = new SwapAfterCheckPathService(file, outsideFile);
+        var store = new SqliteWorkspaceKnowledgeStore(
+            new LocalFileSystem(),
+            pathService,
+            TestRuntimeStorageResolver.Create(Path.Combine(sandbox, "home"), pathService));
+
+        var result = await new WorkspaceIndexService(new LocalFileSystem(), pathService, store)
+            .RefreshAsync(workspace, CancellationToken.None);
+
+        pathService.Swapped.Should().BeTrue();
+        result.SkippedPaths.Should().Contain("src/notes.md");
+        (await store.ListChunksAsync(workspace, CancellationToken.None)).Select(chunk => chunk.Content)
+            .Should().Equal("kept");
+    }
+
+    /// <summary>Replaces one file with a link to another as soon as its path has been checked.</summary>
+    private sealed class SwapAfterCheckPathService(string file, string target) : IPathService
+    {
+        private readonly PathService inner = new();
+
+        public bool Swapped { get; private set; }
+
+        public string GetCanonicalFullPath(string path)
+        {
+            var canonical = inner.GetCanonicalFullPath(path);
+            if (!Swapped && Path.GetFileName(path) == Path.GetFileName(file))
+            {
+                Swapped = true;
+                File.Delete(file);
+                File.CreateSymbolicLink(file, target);
+            }
+
+            return canonical;
+        }
+
+        public string Combine(params string[] parts) => inner.Combine(parts);
+
+        public string GetFullPath(string path) => inner.GetFullPath(path);
+
+        public string GetCurrentDirectory() => inner.GetCurrentDirectory();
+
+        public string? GetFileName(string path) => inner.GetFileName(path);
+
+        public string GetTempPath() => inner.GetTempPath();
+    }
+
     public void Dispose()
     {
-        try
-        {
-            Directory.Delete(sandbox, recursive: true);
-        }
-        catch (IOException)
-        {
-        }
+        TestDirectoryCleanup.DeleteIfExists(sandbox, clearSqlitePools: true);
     }
 
     // useKernelPath false passes no canonical root, which forces the per-component link check used off Linux.
     private static Task<string?> Read(string root, string file, bool useKernelPath = true)
         => WorkspaceIndexService.ReadWorkspaceFileAsync(
             root,
-            useKernelPath ? WorkspaceIndexService.TryResolveCanonicalPath(root) : null,
+            useKernelPath ? new PathService().GetCanonicalFullPath(root) : null,
             file,
             CancellationToken.None);
 }

@@ -29,7 +29,7 @@ public sealed class RuntimeStoragePathResolverTests
             .ToArray();
 
         roots.Should().OnlyHaveUniqueItems();
-        roots[0].Should().EndWith("acme-corp", "clean tenant ids keep their readable directory name");
+        Path.GetFileName(roots[0]).Should().StartWith("acme-corp-", "the directory name stays recognizable");
     }
 
     [Theory]
@@ -110,6 +110,34 @@ public sealed class RuntimeStoragePathResolverTests
 
             var workspacesRoot = Path.Combine(storageRoot, "workspaces");
             Directory.GetDirectories(workspacesRoot).Should().ContainSingle("no empty case-folded root may be created beside the legacy one");
+        }
+        finally
+        {
+            Directory.Delete(userRoot, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Legacy_root_with_sqlite_sessions_should_be_adopted_for_another_casing()
+    {
+        var original = Path.Combine(userRoot, "Work", "Repo");
+        using var scope = accessor.BeginScope(new RuntimeHostContext("test-host", StorageRoot: Path.Combine(userRoot, "hosted-legacy-sqlite")));
+        try
+        {
+            var legacy = new RuntimeStoragePathResolver(pathService, new FixedUserProfilePaths(userRoot), accessor, caseInsensitivePaths: false);
+            var databasePath = legacy.GetSessionStoreDatabasePath(original);
+            Directory.CreateDirectory(Path.GetDirectoryName(databasePath)!);
+            using (var connection = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={databasePath};Pooling=False"))
+            {
+                connection.Open();
+                using var command = connection.CreateCommand();
+                command.CommandText = "CREATE TABLE sessions (payload_json TEXT NOT NULL); INSERT INTO sessions VALUES ('not json'), ($payload);";
+                command.Parameters.AddWithValue("$payload", $$"""{"workingDirectory":{{System.Text.Json.JsonSerializer.Serialize(original)}}}""");
+                command.ExecuteNonQuery();
+            }
+
+            CreateFoldingResolver().GetSharpClawRoot(Path.Combine(userRoot, "work", "repo"))
+                .Should().Be(legacy.GetSharpClawRoot(original));
         }
         finally
         {

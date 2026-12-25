@@ -45,44 +45,30 @@ public sealed class ConcurrencySafeSessionStore(
     private async Task SaveAndRecordOverlayAsync(string workspacePath, ConversationSession session, CancellationToken cancellationToken)
     {
         var previous = await inner.GetByIdAsync(workspacePath, session.Id, cancellationToken).ConfigureAwait(false);
-        await inner.SaveAsync(workspacePath, session, cancellationToken).ConfigureAwait(false);
         if (previous is null)
         {
+            await inner.SaveAsync(workspacePath, session, cancellationToken).ConfigureAwait(false);
             return;
         }
 
-        var overlay = await SessionUpdateScope
-            .ReadOverlayAsync(fileSystem, storagePathResolver, workspacePath, session.Id, cancellationToken)
-            .ConfigureAwait(false);
-        var changed = false;
+        var overlay = await LoadOverlayAsync(workspacePath, session.Id, cancellationToken).ConfigureAwait(false);
+        var changes = new Dictionary<string, SessionOverlayEntry>(StringComparer.Ordinal);
         foreach (var key in SessionUpdateScope.EnumerateKeys(previous).Concat(SessionUpdateScope.EnumerateKeys(session)).Distinct(StringComparer.Ordinal))
         {
             var before = SessionUpdateScope.ReadValue(previous, key);
             var after = SessionUpdateScope.ReadValue(session, key);
-            if (string.Equals(before, after, StringComparison.Ordinal))
+            if (!string.Equals(before, after, StringComparison.Ordinal))
             {
-                continue;
+                changes[key] = new SessionOverlayEntry(before, after);
             }
-
-            overlay[key] = overlay.TryGetValue(key, out var existing)
-                ? existing with { Value = after }
-                : new SessionOverlayEntry(before, after);
-            changed = true;
         }
 
-        if (changed)
-        {
-            await SessionUpdateScope
-                .WriteOverlayAsync(fileSystem, storagePathResolver, workspacePath, session.Id, overlay, cancellationToken)
-                .ConfigureAwait(false);
-        }
+        await SaveJournaledAsync(workspacePath, session, overlay, changes, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task SaveApplyingOverlayAsync(string workspacePath, ConversationSession session, CancellationToken cancellationToken)
     {
-        var overlay = await SessionUpdateScope
-            .ReadOverlayAsync(fileSystem, storagePathResolver, workspacePath, session.Id, cancellationToken)
-            .ConfigureAwait(false);
+        var overlay = await LoadOverlayAsync(workspacePath, session.Id, cancellationToken).ConfigureAwait(false);
         if (overlay.Count == 0)
         {
             await inner.SaveAsync(workspacePath, session, cancellationToken).ConfigureAwait(false);
@@ -93,13 +79,13 @@ public sealed class ConcurrencySafeSessionStore(
             ? new Dictionary<string, string>(StringComparer.Ordinal)
             : new Dictionary<string, string>(session.Metadata, StringComparer.Ordinal);
         var title = session.Title;
-        var overlayChanged = false;
-        foreach (var (key, entry) in overlay.ToArray())
+        var changes = new Dictionary<string, SessionOverlayEntry>(StringComparer.Ordinal);
+        foreach (var (key, entry) in overlay)
         {
             var current = key == SessionUpdateScope.TitleKey
                 ? title
                 : metadata.TryGetValue(key, out var value) ? value : null;
-            if (string.Equals(current, entry.Start, StringComparison.Ordinal))
+            if (entry.IsStale(current))
             {
                 // The saver holds a copy from before the concurrent edit: carry the edit forward.
                 if (key == SessionUpdateScope.TitleKey)
@@ -118,17 +104,63 @@ public sealed class ConcurrencySafeSessionStore(
             else if (!string.Equals(current, entry.Value, StringComparison.Ordinal))
             {
                 // The saver changed this key deliberately after reading the edit: it becomes the latest value.
-                overlay[key] = entry with { Value = current };
-                overlayChanged = true;
+                changes[key] = entry.Advance(current);
             }
         }
 
-        await inner.SaveAsync(workspacePath, session with { Title = title, Metadata = metadata }, cancellationToken).ConfigureAwait(false);
-        if (overlayChanged)
+        await SaveJournaledAsync(workspacePath, session with { Title = title, Metadata = metadata }, overlay, changes, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Saves the snapshot after durably recording the overlay changes that belong to it. The snapshot write is the
+    /// commit point: if it never happens, <see cref="LoadOverlayAsync"/> discards the recorded changes.
+    /// </summary>
+    private async Task SaveJournaledAsync(
+        string workspacePath,
+        ConversationSession session,
+        Dictionary<string, SessionOverlayEntry> overlay,
+        Dictionary<string, SessionOverlayEntry> changes,
+        CancellationToken cancellationToken)
+    {
+        if (changes.Count > 0)
         {
             await SessionUpdateScope
-                .WriteOverlayAsync(fileSystem, storagePathResolver, workspacePath, session.Id, overlay, cancellationToken)
+                .WriteOverlayAsync(fileSystem, storagePathResolver, workspacePath, session.Id, new SessionOverlayDocument(overlay, changes), cancellationToken)
                 .ConfigureAwait(false);
         }
+
+        await inner.SaveAsync(workspacePath, session, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Reads the overlay and settles changes left pending by an earlier save. Every snapshot write settles them first
+    /// while holding the snapshot lock, so the stored snapshot still shows whether that save happened.
+    /// </summary>
+    private async Task<Dictionary<string, SessionOverlayEntry>> LoadOverlayAsync(string workspacePath, string sessionId, CancellationToken cancellationToken)
+    {
+        var document = await SessionUpdateScope
+            .ReadOverlayAsync(fileSystem, storagePathResolver, workspacePath, sessionId, cancellationToken)
+            .ConfigureAwait(false);
+        var entries = new Dictionary<string, SessionOverlayEntry>(document.Entries ?? [], StringComparer.Ordinal);
+        if (document.Pending is not { Count: > 0 } pending)
+        {
+            return entries;
+        }
+
+        var stored = await inner.GetByIdAsync(workspacePath, sessionId, cancellationToken).ConfigureAwait(false);
+        foreach (var (key, change) in pending)
+        {
+            if (stored is not null
+                && string.Equals(SessionUpdateScope.ReadValue(stored, key), change.Value, StringComparison.Ordinal))
+            {
+                entries[key] = entries.TryGetValue(key, out var existing) ? existing.Advance(change.Value) : change;
+            }
+        }
+
+        // Settle durably before the caller changes the snapshot this decision was based on.
+        await SessionUpdateScope
+            .WriteOverlayAsync(fileSystem, storagePathResolver, workspacePath, sessionId, new SessionOverlayDocument(entries, null), cancellationToken)
+            .ConfigureAwait(false);
+        return entries;
     }
 }

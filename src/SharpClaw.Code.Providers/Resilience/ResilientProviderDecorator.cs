@@ -20,7 +20,7 @@ internal sealed class ResilientProviderDecorator : IModelProvider
     private int _consecutiveFailures;
     private DateTimeOffset _circuitOpenedAt;
     private bool _circuitOpen;
-    private DateTimeOffset? _halfOpenProbeStartedAt;
+    private HalfOpenProbe? _halfOpenProbe;
 
     public ResilientProviderDecorator(IModelProvider inner, ProviderResilienceOptions options, ILogger logger)
     {
@@ -42,14 +42,17 @@ internal sealed class ResilientProviderDecorator : IModelProvider
     /// <inheritdoc />
     public Task<ProviderStreamHandle> StartStreamAsync(ProviderRequest request, CancellationToken cancellationToken)
     {
-        ThrowIfCircuitOpen(request);
-        return Task.FromResult(new ProviderStreamHandle(request, ExecuteWithResilienceAsync(request, cancellationToken)));
+        var probe = ThrowIfCircuitOpen(request);
+        return Task.FromResult(new ProviderStreamHandle(request, ExecuteWithResilienceAsync(request, probe, cancellationToken)));
     }
 
     private async IAsyncEnumerable<ProviderEvent> ExecuteWithResilienceAsync(
         ProviderRequest request,
+        HalfOpenProbe? probe,
         [EnumeratorCancellation] CancellationToken callerCancellationToken)
     {
+        // A probe the caller cancels or abandons proves nothing, so the next request must be allowed to probe.
+        using var probeRelease = probe is null ? null : new ProbeRelease(this, probe);
         Exception? lastException = null;
         var attemptsMade = 0;
 
@@ -193,13 +196,13 @@ internal sealed class ResilientProviderDecorator : IModelProvider
             lastException);
     }
 
-    private void ThrowIfCircuitOpen(ProviderRequest request)
+    private HalfOpenProbe? ThrowIfCircuitOpen(ProviderRequest request)
     {
         lock (_lock)
         {
             if (!_circuitOpen)
             {
-                return;
+                return null;
             }
 
             var now = DateTimeOffset.UtcNow;
@@ -208,15 +211,15 @@ internal sealed class ResilientProviderDecorator : IModelProvider
             {
                 // Half-open: admit exactly one probe at a time. A probe that never reports back (stream never
                 // enumerated) expires after the request timeout so the breaker cannot wedge.
-                var probeInFlight = _halfOpenProbeStartedAt is { } probeStartedAt
-                    && now - probeStartedAt < _options.RequestTimeout;
+                var probeInFlight = _halfOpenProbe is { } current
+                    && now - current.StartedAt < _options.RequestTimeout;
                 if (!probeInFlight)
                 {
-                    _halfOpenProbeStartedAt = now;
+                    var probe = _halfOpenProbe = new HalfOpenProbe(now);
                     _logger.LogInformation(
                         "Circuit breaker entering half-open state for provider {Provider}. Allowing probe request.",
                         ProviderName);
-                    return;
+                    return probe;
                 }
 
                 throw new ProviderExecutionException(
@@ -282,7 +285,7 @@ internal sealed class ResilientProviderDecorator : IModelProvider
 
             _consecutiveFailures = 0;
             _circuitOpen = false;
-            _halfOpenProbeStartedAt = null;
+            _halfOpenProbe = null;
         }
     }
 
@@ -306,11 +309,30 @@ internal sealed class ResilientProviderDecorator : IModelProvider
 
             _circuitOpen = true;
             _circuitOpenedAt = DateTimeOffset.UtcNow;
-            _halfOpenProbeStartedAt = null;
+            _halfOpenProbe = null;
             _logger.LogError(
                 "Circuit breaker opened for provider {Provider} after {Failures} consecutive failures.",
                 ProviderName,
                 _consecutiveFailures);
+        }
+    }
+
+    private sealed class HalfOpenProbe(DateTimeOffset startedAt)
+    {
+        public DateTimeOffset StartedAt { get; } = startedAt;
+    }
+
+    private sealed class ProbeRelease(ResilientProviderDecorator owner, HalfOpenProbe probe) : IDisposable
+    {
+        public void Dispose()
+        {
+            lock (owner._lock)
+            {
+                if (ReferenceEquals(owner._halfOpenProbe, probe))
+                {
+                    owner._halfOpenProbe = null;
+                }
+            }
         }
     }
 

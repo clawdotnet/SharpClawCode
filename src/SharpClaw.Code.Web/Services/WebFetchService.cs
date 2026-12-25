@@ -21,15 +21,19 @@ public sealed partial class WebFetchService(HttpClient httpClient, IOptions<WebF
     public async Task<WebFetchDocument> FetchAsync(string url, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(url);
-        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)
-            || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri))
         {
             throw new ArgumentException($"Only absolute http(s) URLs can be fetched: '{url}'.", nameof(url));
         }
 
-        using var response = await ResilientHttpGet
-            .GetAsync(httpClient, url, cancellationToken, HttpCompletionOption.ResponseHeadersRead)
+        return await ResilientHttpGet
+            .WithinTimeoutAsync(httpClient, ct => FetchCoreAsync(url, uri, ct), cancellationToken)
             .ConfigureAwait(false);
+    }
+
+    private async Task<WebFetchDocument> FetchCoreAsync(string url, Uri uri, CancellationToken cancellationToken)
+    {
+        using var response = await FetchPublicAsync(uri, cancellationToken).ConfigureAwait(false);
         var contentType = response.Content.Headers.ContentType?.MediaType;
         var body = await ReadBoundedBodyAsync(response.Content, fetchOptions.MaxResponseBytes, cancellationToken).ConfigureAwait(false);
 
@@ -60,6 +64,21 @@ public sealed partial class WebFetchService(HttpClient httpClient, IOptions<WebF
             Content: DecodeAndNormalize(text));
     }
 
+    private async Task<HttpResponseMessage> FetchPublicAsync(Uri uri, CancellationToken cancellationToken)
+    {
+        for (var redirects = 0; redirects <= 5; redirects++)
+        {
+            PublicNetwork.ValidateUri(uri, fetchOptions.AllowPrivateNetworkAccess);
+            var response = await ResilientHttpGet.GetAsync(httpClient, uri.AbsoluteUri, cancellationToken).ConfigureAwait(false);
+            if ((int)response.StatusCode is not (301 or 302 or 303 or 307 or 308)) return response;
+            var location = response.Headers.Location;
+            response.Dispose();
+            if (location is null) throw new HttpRequestException("Redirect has no destination.");
+            uri = new Uri(uri, location);
+        }
+        throw new HttpRequestException("Too many redirects.");
+    }
+
     /// <summary>
     /// Reads at most <paramref name="maxBytes"/> of the body so a huge or endless response cannot exhaust memory.
     /// </summary>
@@ -85,7 +104,7 @@ public sealed partial class WebFetchService(HttpClient httpClient, IOptions<WebF
         }
 
         var encoding = TryGetEncoding(content.Headers.ContentType?.CharSet) ?? Encoding.UTF8;
-        var text = encoding.GetString(collected.GetBuffer(), 0, (int)collected.Length);
+        var text = encoding.GetString(collected.GetBuffer(), 0, (int)collected.Length).TrimStart('\uFEFF');
         return truncated ? text + $"\n[Response truncated at {limit} bytes.]" : text;
     }
 

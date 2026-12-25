@@ -86,13 +86,13 @@ public sealed class WebServiceAndToolTests
     [InlineData("::ffff:127.0.0.1", false)]
     [InlineData("8.8.8.8", true)]
     [InlineData("2606:4700:4700::1111", true)]
-    public void WebFetchNetworkPolicy_should_only_allow_public_addresses(string address, bool expected)
-        => SharpClaw.Code.Web.Fetch.WebFetchNetworkPolicy.IsPublicAddress(IPAddress.Parse(address)).Should().Be(expected);
+    public void PublicNetwork_should_only_allow_public_addresses(string address, bool expected)
+        => PublicNetwork.IsPublic(IPAddress.Parse(address)).Should().Be(expected);
 
     [Fact]
     public async Task WebFetch_handler_should_refuse_loopback_and_metadata_targets()
     {
-        using var client = new HttpClient(SharpClaw.Code.Web.Fetch.WebFetchNetworkPolicy.CreateHandler(allowPrivateNetworkAccess: false));
+        using var client = new HttpClient(PublicNetwork.CreateHandler(allowPrivateNetworkAccess: false));
         IWebFetchService service = new WebFetchService(client);
 
         var loopback = async () => await service.FetchAsync("http://127.0.0.1:9/", CancellationToken.None);
@@ -116,7 +116,7 @@ public sealed class WebServiceAndToolTests
             Options.Create(new WebFetchOptions { MaxResponseBytes = 100 }));
 
         var file = async () => await service.FetchAsync("file:///etc/passwd", CancellationToken.None);
-        await file.Should().ThrowAsync<ArgumentException>();
+        await file.Should().ThrowAsync<HttpRequestException>();
 
         var document = await service.FetchAsync("https://example.com/large", CancellationToken.None);
         document.Content.Should().Contain("truncated at 100 bytes");
@@ -147,7 +147,7 @@ public sealed class WebServiceAndToolTests
             TurnId: "turn-001",
             WorkspaceRoot: "/workspace",
             WorkingDirectory: "/workspace",
-            PermissionMode: PermissionMode.WorkspaceWrite,
+            PermissionMode: PermissionMode.DangerFullAccess,
             OutputFormat: OutputFormat.Json,
             EnvironmentVariables: null,
             AllowedTools: null,

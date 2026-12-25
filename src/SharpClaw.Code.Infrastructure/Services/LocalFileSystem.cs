@@ -122,7 +122,7 @@ public sealed class LocalFileSystem : IFileSystem
     }
 
     /// <inheritdoc />
-    public Task WriteAllTextAsync(string path, string content, CancellationToken cancellationToken)
+    public async Task WriteAllTextAsync(string path, string content, CancellationToken cancellationToken)
     {
         var directory = Path.GetDirectoryName(path);
         if (!string.IsNullOrWhiteSpace(directory))
@@ -130,7 +130,7 @@ public sealed class LocalFileSystem : IFileSystem
             Directory.CreateDirectory(directory);
         }
 
-        return WriteAllTextAtomicallyAsync(path, content, cancellationToken);
+        await WriteAllTextAtomicallyAsync(path, content, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -145,6 +145,19 @@ public sealed class LocalFileSystem : IFileSystem
         {
             await File.WriteAllTextAsync(path, content, cancellationToken).ConfigureAwait(false);
             return;
+        }
+
+        if (existing.Exists && !OperatingSystem.IsWindows())
+        {
+            // A rename needs no write permission on the target, so check it here: a read-only file must stay unchanged.
+            try
+            {
+                using var probe = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+            }
+            catch (FileNotFoundException)
+            {
+                // Deleted since the check above; the rename recreates it.
+            }
         }
 
         // Short, independent sibling name: appending to the target name could exceed the 255-char component limit.
@@ -382,8 +395,17 @@ public sealed class LocalFileSystem : IFileSystem
     }
 
     /// <inheritdoc />
-    public async Task AppendLineAsync(string path, string line, CancellationToken cancellationToken)
+    public Task AppendLineAsync(string path, string line, CancellationToken cancellationToken)
+        => AppendLinesAsync(path, [line], cancellationToken);
+
+    /// <inheritdoc />
+    public async Task AppendLinesAsync(string path, IReadOnlyList<string> lines, CancellationToken cancellationToken)
     {
+        if (lines.Count == 0)
+        {
+            return;
+        }
+
         var directory = Path.GetDirectoryName(path);
         if (!string.IsNullOrWhiteSpace(directory))
         {
@@ -399,14 +421,18 @@ public sealed class LocalFileSystem : IFileSystem
         try
         {
             crossProcessLock = await AcquireExclusiveFileLockAsync(GetAppendLockPath(path), cancellationToken).ConfigureAwait(false);
-            var payload = new StringBuilder(line.Length + 2);
+            var payload = new StringBuilder();
             if (await EndsWithPartialLineAsync(path, cancellationToken).ConfigureAwait(false))
             {
                 // A previous writer crashed mid-line: terminate that fragment so this record stays parseable.
                 payload.Append('\n');
             }
 
-            payload.Append(line).Append('\n');
+            foreach (var line in lines)
+            {
+                payload.Append(line).Append('\n');
+            }
+
             var bytes = Utf8NoBom.GetBytes(payload.ToString());
 
             // Only opening is retried (sharing violations on Windows). Once bytes may have reached the file, a

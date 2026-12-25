@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using Microsoft.Data.Sqlite;
 using SharpClaw.Code.Infrastructure.Abstractions;
 using SharpClaw.Code.Protocol.Abstractions;
 
@@ -23,6 +24,7 @@ public sealed class RuntimeStoragePathResolver(
     bool? caseInsensitivePaths = null) : IRuntimeStoragePathResolver
 {
     private const string AliasSuffix = ".alias";
+    private const string SessionStoreDatabaseFileName = "session-store.db";
     private static readonly TimeSpan AliasLockTimeout = TimeSpan.FromSeconds(10);
     private static readonly Regex WorkspaceKeyPattern = new("^(?<slug>.+)-(?<hash>[0-9a-f]{12})$", RegexOptions.CultureInvariant);
 
@@ -43,7 +45,7 @@ public sealed class RuntimeStoragePathResolver(
         var sharpClawRoot = pathService.Combine(baseRoot, ".sharpclaw");
         return string.IsNullOrWhiteSpace(hostContext?.TenantId)
             ? sharpClawRoot
-            : pathService.Combine(sharpClawRoot, "tenants", BuildTenantSegment(hostContext!.TenantId!));
+            : GetTenantRoot(sharpClawRoot, hostContext!.TenantId!);
     }
 
     /// <inheritdoc />
@@ -52,7 +54,7 @@ public sealed class RuntimeStoragePathResolver(
 
     /// <inheritdoc />
     public string GetSessionRoot(string workspacePath, string sessionId)
-        => pathService.Combine(GetSessionsRoot(workspacePath), ValidateSessionId(sessionId));
+        => pathService.Combine(GetSessionsRoot(workspacePath), RequireSingleSegment(sessionId, nameof(sessionId)));
 
     /// <inheritdoc />
     public string GetSessionSnapshotPath(string workspacePath, string sessionId)
@@ -60,7 +62,7 @@ public sealed class RuntimeStoragePathResolver(
 
     /// <inheritdoc />
     public string GetSessionTurnLockPath(string workspacePath, string sessionId)
-        => pathService.Combine(GetSessionRoot(workspacePath, sessionId), ".turn.lock");
+        => pathService.Combine(GetSharpClawRoot(workspacePath), "turn-locks", RequireSingleSegment(sessionId, nameof(sessionId)) + ".lock");
 
     /// <inheritdoc />
     public string GetEventsPath(string workspacePath, string sessionId)
@@ -72,7 +74,7 @@ public sealed class RuntimeStoragePathResolver(
 
     /// <inheritdoc />
     public string GetCheckpointPath(string workspacePath, string sessionId, string checkpointId)
-        => pathService.Combine(GetCheckpointsRoot(workspacePath, sessionId), $"{checkpointId}.json");
+        => pathService.Combine(GetCheckpointsRoot(workspacePath, sessionId), $"{RequireSingleSegment(checkpointId, nameof(checkpointId))}.json");
 
     /// <inheritdoc />
     public string GetMutationsRoot(string workspacePath, string sessionId)
@@ -80,7 +82,7 @@ public sealed class RuntimeStoragePathResolver(
 
     /// <inheritdoc />
     public string GetMutationSetPath(string workspacePath, string sessionId, string mutationSetId)
-        => pathService.Combine(GetMutationsRoot(workspacePath, sessionId), $"{mutationSetId}.json");
+        => pathService.Combine(GetMutationsRoot(workspacePath, sessionId), $"{RequireSingleSegment(mutationSetId, nameof(mutationSetId))}.json");
 
     /// <inheritdoc />
     public string GetWorkspaceActiveSessionPath(string workspacePath)
@@ -92,7 +94,7 @@ public sealed class RuntimeStoragePathResolver(
 
     /// <inheritdoc />
     public string GetShareSnapshotPath(string workspacePath, string shareId)
-        => pathService.Combine(GetSharesRoot(workspacePath), $"{shareId}.json");
+        => pathService.Combine(GetSharesRoot(workspacePath), $"{RequireSingleSegment(shareId, nameof(shareId))}.json");
 
     /// <inheritdoc />
     public string GetWorkspaceTodosPath(string workspacePath)
@@ -136,7 +138,7 @@ public sealed class RuntimeStoragePathResolver(
 
     /// <inheritdoc />
     public string GetSessionStoreDatabasePath(string workspacePath)
-        => pathService.Combine(GetSharpClawRoot(workspacePath), "session-store.db");
+        => pathService.Combine(GetSharpClawRoot(workspacePath), SessionStoreDatabaseFileName);
 
     /// <inheritdoc />
     public string GetToolPackagesRoot(string workspacePath)
@@ -156,7 +158,22 @@ public sealed class RuntimeStoragePathResolver(
         var hostContext = hostContextAccessor.Current;
         return string.IsNullOrWhiteSpace(hostContext?.TenantId)
             ? root
-            : pathService.Combine(root, "tenants", BuildTenantSegment(hostContext!.TenantId!));
+            : GetTenantRoot(root, hostContext!.TenantId!);
+    }
+
+    private string GetTenantRoot(string root, string tenantId)
+    {
+        var hash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(tenantId)));
+        var slug = SanitizeSegment(tenantId);
+        var destination = pathService.Combine(root, "tenants-v2", $"{slug[..Math.Min(slug.Length, 24)]}-{hash}");
+        var legacy = pathService.Combine(root, "tenants", slug);
+        if (!Directory.Exists(destination) && Directory.Exists(legacy))
+        {
+            throw new InvalidOperationException(
+                $"Legacy tenant storage requires an ownership check. See docs/sessions.md before migrating '{legacy}' to '{destination}'.");
+        }
+
+        return destination;
     }
 
     private string ResolveHostedWorkspaceRoot(string storageRoot, string workspace)
@@ -307,7 +324,7 @@ public sealed class RuntimeStoragePathResolver(
             yield break;
         }
 
-        // sessions/<id>/session.json, and tenants/<tenant>/sessions/<id>/session.json.
+        // sessions/<id>/session.json or session-store.db, directly or under tenants(-v2)/<tenant>.
         var options = new EnumerationOptions
         {
             RecurseSubdirectories = true,
@@ -317,34 +334,91 @@ public sealed class RuntimeStoragePathResolver(
         };
         foreach (var snapshot in Directory.EnumerateFiles(sharpClawRoot, "session.json", options))
         {
-            string? recorded = null;
+            string? recorded;
             try
             {
                 using var stream = File.OpenRead(snapshot);
                 using var document = JsonDocument.Parse(stream);
-                if (document.RootElement.ValueKind == JsonValueKind.Object)
-                {
-                    foreach (var property in document.RootElement.EnumerateObject())
-                    {
-                        if ((property.NameEquals("workingDirectory") || property.NameEquals("repositoryRoot"))
-                            && property.Value.ValueKind == JsonValueKind.String)
-                        {
-                            recorded = property.Value.GetString();
-                            break;
-                        }
-                    }
-                }
+                recorded = ReadRecordedWorkspacePath(document);
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException)
             {
                 continue;
             }
 
-            if (!string.IsNullOrWhiteSpace(recorded) && Path.IsPathFullyQualified(recorded))
+            if (recorded is not null)
             {
                 yield return recorded;
             }
         }
+
+        foreach (var database in Directory.EnumerateFiles(sharpClawRoot, SessionStoreDatabaseFileName, options))
+        {
+            foreach (var recorded in ReadDatabaseWorkspacePaths(database))
+            {
+                yield return recorded;
+            }
+        }
+    }
+
+    /// <summary>Reads the workspace paths of sessions kept in a SQLite session store, without changing it.</summary>
+    private static List<string> ReadDatabaseWorkspacePaths(string databasePath)
+    {
+        var paths = new List<string>();
+        try
+        {
+            using var connection = new SqliteConnection(new SqliteConnectionStringBuilder
+            {
+                DataSource = databasePath,
+                Mode = SqliteOpenMode.ReadOnly,
+                Pooling = false,
+            }.ToString());
+            connection.Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = "SELECT payload_json FROM sessions;";
+            using var reader = command.ExecuteReader();
+            while (reader.Read())
+            {
+                try
+                {
+                    using var document = JsonDocument.Parse(reader.GetString(0));
+                    if (ReadRecordedWorkspacePath(document) is { } recorded)
+                    {
+                        paths.Add(recorded);
+                    }
+                }
+                catch (JsonException)
+                {
+                    // One unreadable session does not hide the others.
+                }
+            }
+        }
+        catch (SqliteException)
+        {
+            // Not a readable session store; the paths found so far still count.
+        }
+
+        return paths;
+    }
+
+    private static string? ReadRecordedWorkspacePath(JsonDocument document)
+    {
+        if (document.RootElement.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        foreach (var property in document.RootElement.EnumerateObject())
+        {
+            if ((property.NameEquals("workingDirectory") || property.NameEquals("repositoryRoot"))
+                && property.Value.ValueKind == JsonValueKind.String)
+            {
+                var recorded = property.Value.GetString();
+                return !string.IsNullOrWhiteSpace(recorded) && Path.IsPathFullyQualified(recorded) ? recorded : null;
+            }
+        }
+
+        return null;
     }
 
     private static void WriteAlias(string aliasPath, string target)
@@ -363,7 +437,8 @@ public sealed class RuntimeStoragePathResolver(
             {
                 return new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.DeleteOnClose);
             }
-            catch (IOException) when (DateTime.UtcNow < deadline)
+            // Windows reports a lock file whose deletion is pending as access denied.
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException && DateTime.UtcNow < deadline)
             {
                 Thread.Sleep(25);
             }
@@ -384,40 +459,19 @@ public sealed class RuntimeStoragePathResolver(
     }
 
     /// <summary>
-    /// Maps a tenant id to a directory name. Ids that survive sanitization unchanged keep their readable name;
-    /// any id that sanitization alters gets a hash suffix so distinct tenants (for example "acme.corp" and
-    /// "acme/corp") can never share a storage directory.
+    /// Rejects identifiers that would leave their storage directory (separators, rooted paths, dot segments).
+    /// Session and checkpoint IDs reach this from HTTP routes, ACP parameters, and imported bundles.
     /// </summary>
-    private static string BuildTenantSegment(string tenantId)
+    private static string RequireSingleSegment(string value, string parameterName)
     {
-        var sanitized = SanitizeSegment(tenantId);
-        if (string.Equals(sanitized, tenantId, StringComparison.Ordinal))
+        ArgumentException.ThrowIfNullOrWhiteSpace(value, parameterName);
+        // Windows strips trailing dots, so "a." would resolve to another session's directory ("a").
+        if (value.EndsWith('.') || value.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_' or '.')))
         {
-            return sanitized;
+            throw new ArgumentException($"'{value}' is not a valid identifier; use letters, digits, dots, hyphens, and underscores.", parameterName);
         }
 
-        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(tenantId))).ToLowerInvariant()[..12];
-        // '~' can never appear in an id that passes sanitization unchanged, so hashed names live in their own
-        // namespace: no literal tenant id can claim another tenant's generated directory name.
-        return $"{sanitized}~{hash}";
-    }
-
-    private static string ValidateSessionId(string sessionId)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
-        // Windows strips trailing dots and spaces, so ids such as ".. " or "a." would resolve to a different
-        // (possibly parent) directory; reject any id that does not survive that normalization unchanged.
-        if (sessionId.Trim(' ', '.').Length == 0
-            || sessionId.EndsWith('.')
-            || sessionId.EndsWith(' ')
-            || sessionId.IndexOfAny([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar, ':']) >= 0
-            || sessionId.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0
-            || Path.IsPathRooted(sessionId))
-        {
-            throw new ArgumentException($"Session id '{sessionId}' is not a valid single path segment.", nameof(sessionId));
-        }
-
-        return sessionId;
+        return value;
     }
 
     private static string SanitizeSegment(string value)
