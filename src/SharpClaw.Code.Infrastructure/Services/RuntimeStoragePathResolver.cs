@@ -1,5 +1,8 @@
+using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
 using SharpClaw.Code.Infrastructure.Abstractions;
 using SharpClaw.Code.Protocol.Abstractions;
 
@@ -19,7 +22,14 @@ public sealed class RuntimeStoragePathResolver(
     IRuntimeHostContextAccessor hostContextAccessor,
     bool? caseInsensitivePaths = null) : IRuntimeStoragePathResolver
 {
+    private const string AliasSuffix = ".alias";
+    private static readonly TimeSpan AliasLockTimeout = TimeSpan.FromSeconds(10);
+    private static readonly Regex WorkspaceKeyPattern = new("^(?<slug>.+)-(?<hash>[0-9a-f]{12})$", RegexOptions.CultureInvariant);
+
     private readonly bool foldPathCase = caseInsensitivePaths ?? OperatingSystem.IsWindows();
+
+    // Hosted roots already settled in this process, keyed by the case-folded root path.
+    private readonly ConcurrentDictionary<string, string> settledHostedRoots = new(StringComparer.Ordinal);
 
     /// <inheritdoc />
     public string GetSharpClawRoot(string workspacePath)
@@ -167,17 +177,216 @@ public sealed class RuntimeStoragePathResolver(
     private string ResolveHostedWorkspaceRoot(string storageRoot, string workspace)
     {
         var workspacesRoot = pathService.Combine(storageRoot, "workspaces");
-        var current = pathService.Combine(workspacesRoot, BuildWorkspaceKey(workspace, foldPathCase));
-        if (!foldPathCase || Directory.Exists(current))
+        var foldedKey = BuildWorkspaceKey(workspace, foldCase: true);
+        var current = pathService.Combine(workspacesRoot, foldedKey);
+        if (!foldPathCase)
+        {
+            return pathService.Combine(workspacesRoot, BuildWorkspaceKey(workspace, foldCase: false));
+        }
+
+        if (settledHostedRoots.TryGetValue(current, out var settled))
+        {
+            return settled;
+        }
+
+        var resolved = ResolveFoldedHostedRoot(workspacesRoot, foldedKey, current, workspace);
+        return settledHostedRoots.GetOrAdd(current, resolved);
+    }
+
+    /// <summary>
+    /// Before keys were case-folded, "C:\Work\Repo" and "c:\work\repo" hashed to different directories, so a
+    /// root may exist under the exact-case key of whichever spelling first created it. That root is adopted for
+    /// every spelling through an alias file written once, under a lock, next to the folded key. The legacy
+    /// directory is never moved, so processes still using it (including older versions) are not disturbed.
+    /// </summary>
+    private string ResolveFoldedHostedRoot(string workspacesRoot, string foldedKey, string current, string workspace)
+    {
+        if (!Directory.Exists(workspacesRoot))
         {
             return current;
         }
 
-        // Before keys were case-folded, "C:\Repo" and "c:\repo" hashed differently. Keep using a root created
-        // under the old, exact-case key so existing sessions do not disappear.
-        var legacy = pathService.Combine(workspacesRoot, BuildWorkspaceKey(workspace, foldCase: false));
-        return Directory.Exists(legacy) ? legacy : current;
+        if (TryReadSettledRoot(workspacesRoot, foldedKey, current) is { } fast)
+        {
+            return fast;
+        }
+
+        using var migrationLock = AcquireAliasLock(pathService.Combine(workspacesRoot, $".{foldedKey}{AliasSuffix}.lock"));
+        if (TryReadSettledRoot(workspacesRoot, foldedKey, current) is { } settled)
+        {
+            return settled;
+        }
+
+        var legacyRoots = FindLegacyRoots(workspacesRoot, foldedKey, workspace);
+        if (legacyRoots.Count > 1)
+        {
+            throw new InvalidOperationException(
+                $"Workspace '{workspace}' matches several hosted storage directories created before workspace keys ignored "
+                + $"path case: {string.Join(", ", legacyRoots)}. Merge them into one, or write the chosen directory's name to "
+                + $"'{pathService.Combine(workspacesRoot, foldedKey + AliasSuffix)}'.");
+        }
+
+        if (legacyRoots.Count == 0)
+        {
+            return current;
+        }
+
+        WriteAlias(pathService.Combine(workspacesRoot, foldedKey + AliasSuffix), legacyRoots[0]);
+        return pathService.Combine(workspacesRoot, legacyRoots[0]);
     }
+
+    /// <summary>
+    /// Returns the folded root if it exists, else the directory an alias names; <see langword="null"/> when neither
+    /// is settled yet.
+    /// </summary>
+    private string? TryReadSettledRoot(string workspacesRoot, string foldedKey, string current)
+    {
+        if (Directory.Exists(current))
+        {
+            return current;
+        }
+
+        var aliasPath = pathService.Combine(workspacesRoot, foldedKey + AliasSuffix);
+        string target;
+        try
+        {
+            if (!File.Exists(aliasPath))
+            {
+                return null;
+            }
+
+            target = File.ReadAllText(aliasPath).Trim();
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+
+        if (!WorkspaceKeyPattern.IsMatch(target)
+            || target.IndexOfAny([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar]) >= 0)
+        {
+            throw new InvalidOperationException($"Hosted workspace alias '{aliasPath}' does not name a workspace directory.");
+        }
+
+        var targetRoot = pathService.Combine(workspacesRoot, target);
+        if (!Directory.Exists(targetRoot))
+        {
+            throw new InvalidOperationException(
+                $"Hosted workspace alias '{aliasPath}' names '{target}', which no longer exists. Restore it or delete the alias.");
+        }
+
+        return targetRoot;
+    }
+
+    /// <summary>
+    /// Lists directories created under an exact-case key for a spelling of <paramref name="workspace"/>. A directory
+    /// counts only if its hash is the exact-case hash of the current spelling, or of a workspace path recorded in
+    /// one of its sessions that equals this workspace ignoring case; a different workspace with the same folder
+    /// name is never adopted.
+    /// </summary>
+    private List<string> FindLegacyRoots(string workspacesRoot, string foldedKey, string workspace)
+    {
+        var normalized = TrimSeparators(pathService.GetFullPath(workspace));
+        var slug = WorkspaceKeyPattern.Match(foldedKey).Groups["slug"].Value;
+        var exactKey = BuildWorkspaceKey(workspace, foldCase: false);
+        var matches = new List<string>();
+        foreach (var directory in Directory.EnumerateDirectories(workspacesRoot))
+        {
+            var name = Path.GetFileName(directory);
+            var match = WorkspaceKeyPattern.Match(name);
+            if (!match.Success
+                || string.Equals(name, foldedKey, StringComparison.Ordinal)
+                || !string.Equals(match.Groups["slug"].Value, slug, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (string.Equals(name, exactKey, StringComparison.Ordinal)
+                || EnumerateRecordedWorkspacePaths(directory).Any(recorded =>
+                    string.Equals(TrimSeparators(recorded), normalized, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(BuildWorkspaceKey(recorded, foldCase: false), name, StringComparison.Ordinal)))
+            {
+                matches.Add(name);
+            }
+        }
+
+        matches.Sort(StringComparer.Ordinal);
+        return matches;
+    }
+
+    private static IEnumerable<string> EnumerateRecordedWorkspacePaths(string hostedRoot)
+    {
+        var sharpClawRoot = Path.Combine(hostedRoot, ".sharpclaw");
+        if (!Directory.Exists(sharpClawRoot))
+        {
+            yield break;
+        }
+
+        // sessions/<id>/session.json, and tenants(-v2)/<tenant>/sessions/<id>/session.json.
+        var options = new EnumerationOptions
+        {
+            RecurseSubdirectories = true,
+            MaxRecursionDepth = 4,
+            IgnoreInaccessible = true,
+            AttributesToSkip = FileAttributes.ReparsePoint,
+        };
+        foreach (var snapshot in Directory.EnumerateFiles(sharpClawRoot, "session.json", options))
+        {
+            string? recorded = null;
+            try
+            {
+                using var stream = File.OpenRead(snapshot);
+                using var document = JsonDocument.Parse(stream);
+                if (document.RootElement.ValueKind == JsonValueKind.Object)
+                {
+                    foreach (var property in document.RootElement.EnumerateObject())
+                    {
+                        if ((property.NameEquals("workingDirectory") || property.NameEquals("repositoryRoot"))
+                            && property.Value.ValueKind == JsonValueKind.String)
+                        {
+                            recorded = property.Value.GetString();
+                            break;
+                        }
+                    }
+                }
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException)
+            {
+                continue;
+            }
+
+            if (!string.IsNullOrWhiteSpace(recorded) && Path.IsPathFullyQualified(recorded))
+            {
+                yield return recorded;
+            }
+        }
+    }
+
+    private static void WriteAlias(string aliasPath, string target)
+    {
+        var tempPath = $"{aliasPath}.{Guid.NewGuid():N}.tmp";
+        File.WriteAllText(tempPath, target);
+        File.Move(tempPath, aliasPath, overwrite: true);
+    }
+
+    private static FileStream AcquireAliasLock(string lockPath)
+    {
+        var deadline = DateTime.UtcNow + AliasLockTimeout;
+        while (true)
+        {
+            try
+            {
+                return new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.DeleteOnClose);
+            }
+            catch (IOException) when (DateTime.UtcNow < deadline)
+            {
+                Thread.Sleep(25);
+            }
+        }
+    }
+
+    private static string TrimSeparators(string path)
+        => path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
 
     private string BuildWorkspaceKey(string workspacePath, bool foldCase)
     {
