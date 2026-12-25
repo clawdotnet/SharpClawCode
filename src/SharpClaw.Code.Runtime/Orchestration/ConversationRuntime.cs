@@ -584,6 +584,12 @@ public sealed class ConversationRuntime(
             }
 
             primary = ClampPrimaryModeForCustomCommand(baseline ?? PrimaryMode.Build, definition.PrimaryModeOverride);
+            if (context.PrimaryMode is null && primary == (baseline ?? PrimaryMode.Build))
+            {
+                // Nothing to override: leave the mode unspecified so the turn inherits what is saved once it holds the
+                // session lock. Passing the value read here would undo a mode another turn sets in the meantime.
+                primary = null;
+            }
         }
 
         return await RunPromptAsync(
