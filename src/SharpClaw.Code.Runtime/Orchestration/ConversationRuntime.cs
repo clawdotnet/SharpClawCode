@@ -460,9 +460,10 @@ public sealed class ConversationRuntime(
         }
         catch (ProviderExecutionException exception)
         {
-            await AppendProviderFailureEventsAsync(workspacePath, session.Id, turnId, exception, runtimeEvents).ConfigureAwait(false);
+            // Save recovery state for the turn's edits first, so diagnostics can never delay or prevent it.
             string? preservedCheckpointId = null;
             if (!mutationsPersisted) (session, preservedCheckpointId) = await PreserveInterruptedMutationsAsync(workspacePath, session, turnId, completedMutations ?? capturedMutations?.ToSnapshot() ?? [], mutationCheckpointId).ConfigureAwait(false);
+            await AppendProviderFailureEventsAsync(workspacePath, session.Id, turnId, exception, runtimeEvents).ConfigureAwait(false);
             session = await PersistTurnFailureAsync(
                 workspacePath,
                 session,
