@@ -59,6 +59,8 @@ public sealed class InboundMcpStdioTests
         builder.Services.AddSharpClawRuntime(builder.Configuration);
         using var host = builder.Build();
         var session = (await host.Services.GetRequiredService<ISessionStore>().GetLatestAsync(fixture.Root, timeout.Token))!;
+        (await host.Services.GetRequiredService<ISessionStore>().ListAllAsync(fixture.Root, timeout.Token))
+            .Should().ContainSingle("both calls came from one client connection");
         CheckpointMutationCoordinator.ToSnapshot(session).TotalMutationSets.Should().Be(1);
         var undo = await host.Services.GetRequiredService<CheckpointMutationCoordinator>().TryUndoAsync(fixture.Root, session.Id, timeout.Token);
         undo.Succeeded.Should().BeTrue();

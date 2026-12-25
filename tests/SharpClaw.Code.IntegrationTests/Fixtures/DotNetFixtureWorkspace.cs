@@ -1,3 +1,4 @@
+using System.Xml.Linq;
 using SharpClaw.Code.Infrastructure.Models;
 using SharpClaw.Code.Infrastructure.Services;
 using SharpClaw.Code.Memory.Abstractions;
@@ -22,9 +23,28 @@ internal sealed class DotNetFixtureWorkspace : IDisposable
             Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
             File.Copy(path, destination);
         }
+        UseCentralPackageVersions(Path.Combine(Root, "Fixture.Tests", "Fixture.Tests.csproj"));
         var fileSystem = new LocalFileSystem();
         var pathService = new PathService();
         Service = new DotNetWorkspaceSemanticService(fileSystem, pathService, new DotNetWorkspaceTargetResolver(fileSystem, pathService));
+    }
+
+    /// <summary>
+    /// The fixture restores from an empty feed, so it can only use package versions this repository already restored.
+    /// Taking them from the central list keeps package updates from breaking it.
+    /// </summary>
+    private static void UseCentralPackageVersions(string projectPath)
+    {
+        var versions = XDocument.Load(Path.Combine(AppContext.BaseDirectory, "CentralPackageVersions.xml"))
+            .Descendants("PackageVersion")
+            .ToDictionary(element => element.Attribute("Include")!.Value, element => element.Attribute("Version")!.Value, StringComparer.OrdinalIgnoreCase);
+        var project = XDocument.Load(projectPath);
+        foreach (var reference in project.Descendants("PackageReference"))
+        {
+            reference.SetAttributeValue("Version", versions[reference.Attribute("Include")!.Value]);
+        }
+
+        project.Save(projectPath);
     }
 
     internal static async Task<DotNetFixtureWorkspace> CreateAsync(bool includeTests = false)
@@ -55,7 +75,29 @@ internal sealed class DotNetFixtureWorkspace : IDisposable
     public void Dispose()
     {
         Service.Dispose();
-        if (Directory.Exists(Root)) Directory.Delete(Root, recursive: true);
+        DeleteWithRetry(Root);
+    }
+
+    /// <summary>
+    /// Child processes launched by a test (for example a stdio MCP server the client force-killed after its
+    /// shutdown timeout) can keep files such as SQLite databases open for a moment after they exit; on Windows
+    /// that makes an immediate recursive delete fail with a sharing violation. Retry briefly before giving up.
+    /// </summary>
+    private static void DeleteWithRetry(string path)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                if (Directory.Exists(path)) Directory.Delete(path, recursive: true);
+                return;
+            }
+            catch (Exception exception) when ((exception is IOException or UnauthorizedAccessException) && attempt < 50)
+            {
+                Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+                Thread.Sleep(200);
+            }
+        }
     }
 
     internal sealed class RecordingAuthorization : IDotNetWorkspaceEvaluationAuthorization

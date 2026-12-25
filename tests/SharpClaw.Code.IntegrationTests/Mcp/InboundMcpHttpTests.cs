@@ -71,6 +71,42 @@ public sealed class InboundMcpHttpTests
         (await first.ListToolsAsync()).Should().HaveCount(9);
     }
 
+    /// <summary>One connection keeps one durable session across calls, a reconnect gets a new one, and shutdown completes with a client attached.</summary>
+    [Fact]
+    public async Task Stateful_http_reuses_the_session_per_connection_and_survives_reconnect_and_shutdown()
+    {
+        using var fixture = await DotNetFixtureWorkspace.CreateAsync();
+        const string token = "test-only-mcp-token-927354";
+        var server = await HttpHost.StartAsync(new(fixture.Root, PermissionMode.DangerFullAccess, true,
+            Transport: SharpClawMcpTransport.Http, Port: FreePort(), BearerToken: token));
+        McpClient? reconnected = null;
+        try
+        {
+            var store = server.Host.Services.GetRequiredService<ISessionStore>();
+            var query = new Dictionary<string, object?> { ["query"] = "Invoice" };
+            string? firstSessionId;
+            await using (var client = await ClientAsync(server.Endpoint, token))
+            {
+                firstSessionId = client.SessionId;
+                firstSessionId.Should().NotBeNullOrEmpty("the server must negotiate a stateful connection");
+                (await client.CallToolAsync("workspace_search", query)).IsError.Should().NotBeTrue();
+                (await client.CallToolAsync("workspace_search", query)).IsError.Should().NotBeTrue();
+                (await store.ListAllAsync(fixture.Root, CancellationToken.None)).Should().ContainSingle();
+            }
+
+            reconnected = await ClientAsync(server.Endpoint, token);
+            reconnected.SessionId.Should().NotBeNullOrEmpty().And.NotBe(firstSessionId);
+            (await reconnected.CallToolAsync("workspace_search", query)).IsError.Should().NotBeTrue();
+            (await store.ListAllAsync(fixture.Root, CancellationToken.None)).Should().HaveCount(2);
+        }
+        finally
+        {
+            // Disposing waits for the listener to stop and throws if an attached client keeps it alive.
+            await server.DisposeAsync();
+            if (reconnected is not null) await reconnected.DisposeAsync();
+        }
+    }
+
     /// <summary>Only explicit listeners bind, even with hostile workspace and environment endpoint configuration.</summary>
     [Fact]
     public async Task Workspace_and_environment_cannot_override_validated_listener()
@@ -163,10 +199,7 @@ public sealed class InboundMcpHttpTests
         }));
 
     private static int FreePort()
-    {
-        using var socket = new TcpListener(IPAddress.Loopback, 0); socket.Start();
-        return ((IPEndPoint)socket.LocalEndpoint).Port;
-    }
+        => SharpClaw.Code.IntegrationTests.Support.LoopbackPorts.Reserve();
 
     private sealed class HttpHost : IAsyncDisposable
     {

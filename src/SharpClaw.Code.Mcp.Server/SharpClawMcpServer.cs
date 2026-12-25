@@ -26,7 +26,7 @@ public sealed partial class SharpClawMcpServer(SharpClawMcpToolBridge bridge) : 
             Handlers = new McpServerHandlers
             {
                 ListToolsHandler = (request, ct) => bridge.ListAsync(options, ct),
-                CallToolHandler = (request, ct) => bridge.CallAsync(options, request, ct),
+                CallToolHandler = bridge.CreateConnectionCallHandler(options),
             },
         };
         await using var server = McpServer.Create(new StdioServerTransport(serverOptions, NullLoggerFactory.Instance), serverOptions);

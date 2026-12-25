@@ -122,7 +122,10 @@ These services are intentionally small and runtime-owned rather than separate or
 
 ## Embedded server
 
-**`IWorkspaceHttpServer`** / **`WorkspaceHttpServer`** expose a minimal local HTTP surface for editor and automation clients:
+**`IWorkspaceHttpServer`** / **`WorkspaceHttpServer`** expose a minimal local HTTP surface for editor and automation clients.
+
+The server refuses to start unless `SHARPCLAW_SERVER_TOKEN` holds a secret of at least 32 non-whitespace characters, and every endpoint (including `/s/{shareId}`) requires it as `Authorization: Bearer <secret>` or `X-SharpClaw-Server-Token: <secret>`. Use the header form when `Authorization` carries an OIDC approval identity. Requests with an unexpected `Host`, or an `Origin` other than the server itself, are rejected with 403, and request bodies must be `application/json`. Requests cannot choose a tenant: an authenticated principal or a `tenantId` in the body that differs from the host's tenant is rejected with 403. A host without a tenant serves each authenticated principal from that principal's own tenant. Request JSON cannot raise the host's permission mode or leave a host-selected Plan/Research mode, and session IDs must be single path segments.
+
 
 - `POST /v1/prompt`
 - `GET /v1/sessions`
@@ -151,6 +154,10 @@ The embedded server also exposes a tenant-aware admin/control surface under `/v1
 - `POST /v1/admin/tool-packages/install`
 - `GET /v1/admin/usage/summary`
 - `GET /v1/admin/usage/detail`
+
+The admin event stream replays retained events in order, then follows live publications. A subscriber that falls behind the shared ring receives an SSE `gap` event before the connection closes. Reload the affected session from durable storage, then reconnect. The ring size is configured by `RuntimeEventRingBufferCapacity`.
+
+Scheduled hosts sharing a storage root claim each due occurrence before executing the prompt. A host exit after the claim can leave that occurrence unfinished. The next occurrence remains scheduled, and an operator can request a manual run. Pausing, editing, deleting, or recreating a schedule during execution preserves the operator's changes. A failed verification is recorded as a failed schedule run. Custom stores can implement `IAtomicScheduledPromptStore` for native transactions. The scheduler coordinates other stores with a short file lock in the shared storage root.
 
 Admin requests reuse the normalized `RuntimeCommandContext.HostContext`, so tenant id, host id, storage root, and selected session store backend remain consistent between CLI, SDK, and HTTP-hosted invocations.
 

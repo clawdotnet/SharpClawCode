@@ -35,12 +35,21 @@ public sealed partial class SharpClawMcpServer
             { Name = "SharpClaw.Code", Version = typeof(SharpClawMcpServer).Assembly.GetName().Version?.ToString() ?? "1.0.0" })
             .WithHttpTransport(transport =>
             {
+                // Each connection owns one durable SharpClaw session, its approvals and its mutation lock, so stateless
+                // requests would lose them. Clients on newer protocol revisions negotiate down to a stateful one.
                 transport.Stateless = false;
+#pragma warning disable MCP9006 // The idle limits are obsolete only because stateful mode is; they bound abandoned sessions here.
                 transport.IdleTimeout = TimeSpan.FromMinutes(5);
                 transport.MaxIdleSessionCount = 64;
+#pragma warning restore MCP9006
+                // Invoked once per stateful connection, so the handler's session state lives exactly as long as the connection.
+                transport.ConfigureSessionOptions = (_, session, _) =>
+                {
+                    session.Handlers.CallToolHandler = bridge.CreateConnectionCallHandler(options);
+                    return Task.CompletedTask;
+                };
             })
-            .WithListToolsHandler((request, ct) => bridge.ListAsync(options, ct))
-            .WithCallToolHandler((request, ct) => bridge.CallAsync(options, request, ct));
+            .WithListToolsHandler((request, ct) => bridge.ListAsync(options, ct));
         await using var app = builder.Build();
         app.Use(async (context, next) =>
         {
