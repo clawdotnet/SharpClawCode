@@ -1,3 +1,4 @@
+using SharpClaw.Code.Sessions.Abstractions;
 using FluentAssertions;
 using Microsoft.Extensions.DependencyInjection;
 using SharpClaw.Code.Protocol.Commands;
@@ -54,6 +55,195 @@ public sealed class PlanModeWorkflowTests
         var todos = await todoService.GetSnapshotAsync(workspacePath, result.Session.Id, CancellationToken.None);
         todos.SessionTodos.Should().ContainSingle(item => item.Title == "PLAN-001: Audit the current git/worktree seams" && item.OwnerAgentId == "deep-planning");
         todos.SessionTodos.Should().ContainSingle(item => item.Title == "PLAN-002: Wire worktree creation into session orchestration" && item.Status == TodoStatus.InProgress);
+    }
+
+    /// <summary>
+    /// Ensures a custom command's Build override cannot take a persisted Plan session out of plan mode when the
+    /// caller passes no explicit mode.
+    /// </summary>
+    [Fact]
+    public async Task ExecuteCustomCommand_without_context_mode_should_keep_the_sessions_plan_mode()
+    {
+        var workspacePath = CreateTemporaryWorkspace();
+        Directory.CreateDirectory(Path.Combine(workspacePath, ".sharpclaw", "commands"));
+        await File.WriteAllTextAsync(
+            Path.Combine(workspacePath, ".sharpclaw", "commands", "ship.md"),
+            """
+            ---
+            description: Try to switch to build mode
+            primaryMode: build
+            ---
+            Implement $ARGUMENTS
+            """);
+        using var serviceProvider = CreateRuntimeServices(services =>
+        {
+            services.AddSingleton<IProviderRequestPreflight, PassthroughPreflight>();
+            services.AddSingleton<IAuthFlowService, AlwaysAuthenticatedAuthFlowService>();
+            services.AddSingleton<IModelProviderResolver, PlanModelProviderResolver>();
+        });
+        var runtime = serviceProvider.GetRequiredService<IConversationRuntime>();
+        var commands = serviceProvider.GetRequiredService<IRuntimeCommandService>();
+
+        var planned = await runtime.RunPromptAsync(
+            new RunPromptRequest(
+                Prompt: "Plan the next slice",
+                SessionId: null,
+                WorkingDirectory: workspacePath,
+                PermissionMode: PermissionMode.WorkspaceWrite,
+                OutputFormat: OutputFormat.Text,
+                Metadata: new Dictionary<string, string> { ["provider"] = "plan-provider", ["model"] = "plan-model" },
+                PrimaryMode: PrimaryMode.Plan),
+            CancellationToken.None);
+
+        var result = await commands.ExecuteCustomCommandAsync(
+            "ship",
+            "the slice",
+            new RuntimeCommandContext(
+                WorkingDirectory: workspacePath,
+                Model: "plan-model",
+                PermissionMode: PermissionMode.WorkspaceWrite,
+                OutputFormat: OutputFormat.Text,
+                PrimaryMode: null,
+                SessionId: planned.Session.Id),
+            CancellationToken.None);
+
+        result.PlanResult.Should().NotBeNull("the persisted plan mode must survive the command's build override");
+        result.Session.Metadata![SharpClawWorkflowMetadataKeys.PrimaryMode].Should().BeEquivalentTo(nameof(PrimaryMode.Plan));
+    }
+
+    /// <summary>
+    /// Ensures a custom command with no explicit session or mode runs in the session selected by buffered editor
+    /// context, and inherits that session's mode, rather than the workspace's latest session.
+    /// </summary>
+    [Fact]
+    public async Task ExecuteCustomCommand_without_session_or_mode_should_run_in_the_editor_selected_session()
+    {
+        var workspacePath = CreateTemporaryWorkspace();
+        Directory.CreateDirectory(Path.Combine(workspacePath, ".sharpclaw", "commands"));
+        await File.WriteAllTextAsync(
+            Path.Combine(workspacePath, ".sharpclaw", "commands", "ship.md"),
+            """
+            ---
+            description: Try to switch to build mode
+            primaryMode: build
+            ---
+            Implement $ARGUMENTS
+            """);
+        using var serviceProvider = CreateRuntimeServices(services =>
+        {
+            services.AddSingleton<IProviderRequestPreflight, PassthroughPreflight>();
+            services.AddSingleton<IAuthFlowService, AlwaysAuthenticatedAuthFlowService>();
+            services.AddSingleton<IModelProviderResolver, PlanModelProviderResolver>();
+        });
+        var runtime = serviceProvider.GetRequiredService<IConversationRuntime>();
+        var commands = serviceProvider.GetRequiredService<IRuntimeCommandService>();
+        var metadata = new Dictionary<string, string> { ["provider"] = "plan-provider", ["model"] = "plan-model" };
+
+        // The editor's session is in plan mode; a newer build-mode session is the workspace's latest.
+        var editorSession = await runtime.RunPromptAsync(
+            new RunPromptRequest("Plan the next slice", null, workspacePath, PermissionMode.WorkspaceWrite, OutputFormat.Text, metadata, PrimaryMode: PrimaryMode.Plan),
+            CancellationToken.None);
+        var latestSession = await runtime.CreateSessionAsync(workspacePath, PermissionMode.WorkspaceWrite, OutputFormat.Text, CancellationToken.None);
+        latestSession.Id.Should().NotBe(editorSession.Session.Id);
+        serviceProvider.GetRequiredService<IEditorContextBuffer>().Publish(
+            new EditorContextPayload(workspacePath, Path.Combine(workspacePath, "Program.cs"), null, editorSession.Session.Id));
+
+        var result = await commands.ExecuteCustomCommandAsync(
+            "ship",
+            "the slice",
+            new RuntimeCommandContext(
+                WorkingDirectory: workspacePath,
+                Model: "plan-model",
+                PermissionMode: PermissionMode.WorkspaceWrite,
+                OutputFormat: OutputFormat.Text,
+                PrimaryMode: null,
+                SessionId: null),
+            CancellationToken.None);
+
+        result.Session.Id.Should().Be(editorSession.Session.Id, "buffered editor context selects the session the command runs in");
+        result.PlanResult.Should().NotBeNull("the command inherits the editor-selected session's plan mode");
+    }
+
+    /// <summary>
+    /// Ensures a command that does not change the session's mode keeps a mode saved by another turn between reading
+    /// the session and starting the command's own turn.
+    /// </summary>
+    [Fact]
+    public async Task ExecuteCustomCommand_should_not_overwrite_a_mode_saved_while_it_was_starting()
+    {
+        var workspacePath = CreateTemporaryWorkspace();
+        Directory.CreateDirectory(Path.Combine(workspacePath, ".sharpclaw", "commands"));
+        await File.WriteAllTextAsync(
+            Path.Combine(workspacePath, ".sharpclaw", "commands", "ship.md"),
+            """
+            ---
+            description: Build mode command
+            primaryMode: build
+            ---
+            Implement $ARGUMENTS
+            """);
+        ModeSwitchingSessionStore? store = null;
+        using var serviceProvider = CreateRuntimeServices(services =>
+        {
+            services.AddSingleton<IProviderRequestPreflight, PassthroughPreflight>();
+            services.AddSingleton<IAuthFlowService, AlwaysAuthenticatedAuthFlowService>();
+            services.AddSingleton<IModelProviderResolver, PlanModelProviderResolver>();
+            var original = services.Last(descriptor => descriptor.ServiceType == typeof(ISessionStore));
+            services.Remove(original);
+            services.AddSingleton<ISessionStore>(sp => store = new ModeSwitchingSessionStore((ISessionStore)(original.ImplementationInstance
+                ?? original.ImplementationFactory?.Invoke(sp)
+                ?? ActivatorUtilities.CreateInstance(sp, original.ImplementationType!))));
+        });
+        var runtime = serviceProvider.GetRequiredService<IConversationRuntime>();
+        var commands = serviceProvider.GetRequiredService<IRuntimeCommandService>();
+        var session = await runtime.CreateSessionAsync(workspacePath, PermissionMode.WorkspaceWrite, OutputFormat.Text, CancellationToken.None);
+
+        store!.SwitchToPlanAfterNextRead = true;
+        var result = await commands.ExecuteCustomCommandAsync(
+            "ship",
+            "the slice",
+            new RuntimeCommandContext(
+                WorkingDirectory: workspacePath,
+                Model: "plan-model",
+                PermissionMode: PermissionMode.WorkspaceWrite,
+                OutputFormat: OutputFormat.Text,
+                PrimaryMode: null,
+                SessionId: session.Id),
+            CancellationToken.None);
+
+        store.SwitchToPlanAfterNextRead.Should().BeFalse("the command must have read the session");
+        result.Session.Metadata![SharpClawWorkflowMetadataKeys.PrimaryMode].Should().BeEquivalentTo(nameof(PrimaryMode.Plan));
+    }
+
+    /// <summary>Saves plan mode right after a session is read, as a concurrent turn would.</summary>
+    private sealed class ModeSwitchingSessionStore(ISessionStore inner) : ISessionStore
+    {
+        internal bool SwitchToPlanAfterNextRead { get; set; }
+
+        public Task SaveAsync(string workspacePath, ConversationSession session, CancellationToken cancellationToken)
+            => inner.SaveAsync(workspacePath, session, cancellationToken);
+
+        public async Task<ConversationSession?> GetByIdAsync(string workspacePath, string sessionId, CancellationToken cancellationToken)
+        {
+            var session = await inner.GetByIdAsync(workspacePath, sessionId, cancellationToken);
+            if (SwitchToPlanAfterNextRead && session is not null)
+            {
+                SwitchToPlanAfterNextRead = false;
+                var metadata = new Dictionary<string, string>(session.Metadata ?? [], StringComparer.Ordinal)
+                {
+                    [SharpClawWorkflowMetadataKeys.PrimaryMode] = nameof(PrimaryMode.Plan),
+                };
+                await inner.SaveAsync(workspacePath, session with { Metadata = metadata }, cancellationToken);
+            }
+
+            return session;
+        }
+
+        public Task<ConversationSession?> GetLatestAsync(string workspacePath, CancellationToken cancellationToken)
+            => inner.GetLatestAsync(workspacePath, cancellationToken);
+
+        public Task<IReadOnlyList<ConversationSession>> ListAllAsync(string workspacePath, CancellationToken cancellationToken)
+            => inner.ListAllAsync(workspacePath, cancellationToken);
     }
 
     private static string CreateTemporaryWorkspace()

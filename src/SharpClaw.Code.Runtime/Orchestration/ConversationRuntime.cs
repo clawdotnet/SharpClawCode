@@ -1,5 +1,5 @@
-using System.Collections.Concurrent;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using SharpClaw.Code.Infrastructure.Abstractions;
@@ -21,9 +21,12 @@ using SharpClaw.Code.Runtime.Mutations;
 using SharpClaw.Code.Runtime.Turns;
 using SharpClaw.Code.Runtime.Workflow;
 using SharpClaw.Code.Sessions.Abstractions;
+using SharpClaw.Code.Sessions.Concurrency;
 using SharpClaw.Code.Sessions.Storage;
 using SharpClaw.Code.Telemetry;
 using SharpClaw.Code.Telemetry.Abstractions;
+
+using static SharpClaw.Code.Runtime.Orchestration.SessionMetadataHelpers;
 
 namespace SharpClaw.Code.Runtime.Orchestration;
 
@@ -32,7 +35,6 @@ namespace SharpClaw.Code.Runtime.Orchestration;
 /// </summary>
 public sealed class ConversationRuntime(
     ISessionStore sessionStore,
-    IEventStore eventStore,
     IRuntimeEventPublisher eventPublisher,
     ICheckpointStore checkpointStore,
     ITurnRunner turnRunner,
@@ -42,33 +44,25 @@ public sealed class ConversationRuntime(
     IPathService pathService,
     IRuntimeStoragePathResolver storagePathResolver,
     IRuntimeHostContextAccessor hostContextAccessor,
-    IOperationalDiagnosticsCoordinator operationalDiagnostics,
     ICustomCommandDiscoveryService customCommandDiscovery,
-    ISessionExportService sessionExportService,
     IWorkspaceSessionAttachmentStore workspaceSessionAttachmentStore,
     IEditorContextBuffer editorContextBuffer,
     CheckpointMutationCoordinator checkpointMutationCoordinator,
-    ISessionCoordinator sessionCoordinator,
-    IPortableSessionBundleService portableSessionBundleService,
     IPlanWorkflowService planWorkflowService,
     ISpecWorkflowService specWorkflowService,
     ISharpClawConfigService sharpClawConfigService,
     IAgentCatalogService agentCatalogService,
     IShareSessionService shareSessionService,
-    IConversationCompactionService conversationCompactionService,
     IHookDispatcher hookDispatcher,
+    SessionTurnLock sessionTurnLock,
+    RuntimeDiagnosticsCommands diagnosticsCommands,
+    SessionAdminCommands sessionAdminCommands,
     ILogger<ConversationRuntime> logger,
     TurnMutationJournal? mutationJournal = null,
     IMutationSetStore? mutationSets = null) : IConversationRuntime, IRuntimeCommandService
 {
-    private const string LastTurnSequenceKey = "lastTurnSequence";
     private const string CanceledTurnReason = "The turn was canceled.";
     private const string FailedTurnReason = "The turn failed.";
-
-    private static readonly ConcurrentDictionary<string, SemaphoreSlim> SessionMutexes = new(StringComparer.Ordinal);
-
-    private static SemaphoreSlim GetSessionMutex(string workspacePath, string sessionId)
-        => SessionMutexes.GetOrAdd($"{workspacePath}\u0000{sessionId}", static _ => new SemaphoreSlim(1, 1));
 
     /// <inheritdoc />
     public async Task<ConversationSession> CreateSessionAsync(string workspacePath, PermissionMode permissionMode, OutputFormat outputFormat, CancellationToken cancellationToken)
@@ -99,8 +93,12 @@ public sealed class ConversationRuntime(
     }
 
     /// <inheritdoc />
-    public Task<ConversationSession?> GetSessionAsync(string workspacePath, string sessionId, CancellationToken cancellationToken)
-        => sessionStore.GetByIdAsync(NormalizeWorkspacePath(workspacePath), sessionId, cancellationToken);
+    public async Task<ConversationSession?> GetSessionAsync(string workspacePath, string sessionId, CancellationToken cancellationToken)
+    {
+        var workspace = NormalizeWorkspacePath(workspacePath);
+        await sessionTurnLock.RecoverIfPendingAsync(workspace, sessionId, cancellationToken).ConfigureAwait(false);
+        return await sessionStore.GetByIdAsync(workspace, sessionId, cancellationToken).ConfigureAwait(false);
+    }
 
     /// <inheritdoc />
     public Task<ConversationSession?> GetLatestSessionAsync(string workspacePath, CancellationToken cancellationToken)
@@ -110,13 +108,15 @@ public sealed class ConversationRuntime(
     public async Task<TurnExecutionResult> RunPromptAsync(RunPromptRequest request, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(request.Prompt);
+        request = request with { HostContext = request.HostContext ?? hostContextAccessor.Current };
         using var hostScope = hostContextAccessor.BeginScope(request.HostContext);
 
         var workspacePath = NormalizeWorkspacePath(request.WorkingDirectory);
         request = EnrichRequestWithEditorIngress(workspacePath, request);
+        var explicitPrimaryMode = request.PrimaryMode;
         request = await ApplyAgentAndConfigDefaultsAsync(workspacePath, request, cancellationToken).ConfigureAwait(false);
         var runtimeEvents = new List<RuntimeEvent>();
-        var session = await ResolveSessionAsync(workspacePath, request, cancellationToken).ConfigureAwait(false);
+        var session = await ResolveSessionAsync(workspacePath, request.SessionId, cancellationToken).ConfigureAwait(false);
         var isNewSession = false;
 
         if (session is null)
@@ -130,31 +130,30 @@ public sealed class ConversationRuntime(
             throw new InvalidOperationException($"Unable to resume session '{request.SessionId}'.");
         }
 
+        await using var sessionLock = await sessionTurnLock.AcquireAsync(workspacePath, session.Id, cancellationToken).ConfigureAwait(false);
+
+        // Start a fresh concurrent-edit overlay *before* re-reading: edits made earlier are in the snapshot we
+        // are about to read, and edits made from now on are recorded and carried into this turn's saves.
+        await SessionUpdateScope.ResetOverlayAsync(fileSystem, storagePathResolver, workspacePath, session.Id, cancellationToken).ConfigureAwait(false);
+
+        // Re-read the session inside the lock so the turn sequence read-modify-write is consistent across concurrent prompts.
+        var refreshed = await sessionStore.GetByIdAsync(workspacePath, session.Id, cancellationToken).ConfigureAwait(false);
+        if (refreshed is not null)
+        {
+            session = refreshed;
+        }
+
+        if (explicitPrimaryMode is null && GetSavedPrimaryMode(session) is { } persistedMode)
+            request = request with { PrimaryMode = persistedMode };
         session = await EnsurePrimaryModePersistedAsync(workspacePath, session, request.PrimaryMode, cancellationToken).ConfigureAwait(false);
         session = await EnsureApprovalSettingsPersistedAsync(workspacePath, session, request.ApprovalSettings, cancellationToken).ConfigureAwait(false);
 
-        var sessionMutex = GetSessionMutex(workspacePath, session.Id);
-        await sessionMutex.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            var turnLockPath = storagePathResolver.GetSessionTurnLockPath(workspacePath, session.Id);
-            await using var crossProcessTurnLock = await fileSystem
-                .AcquireExclusiveFileLockAsync(turnLockPath, cancellationToken)
-                .ConfigureAwait(false);
-
-            // Re-read the session inside the lock so the turn sequence read-modify-write is consistent across concurrent prompts.
-            var refreshed = await sessionStore.GetByIdAsync(workspacePath, session.Id, cancellationToken).ConfigureAwait(false);
-            if (refreshed is not null)
-            {
-                session = refreshed;
-            }
-
-            session = await EnsureRecoverableFromFailedForPromptAsync(
-                    workspacePath,
-                    session,
-                    runtimeEvents,
-                    cancellationToken)
-                .ConfigureAwait(false);
+        session = await EnsureRecoverableFromFailedForPromptAsync(
+                workspacePath,
+                session,
+                runtimeEvents,
+                cancellationToken)
+            .ConfigureAwait(false);
 
         if (isNewSession)
         {
@@ -250,6 +249,7 @@ public sealed class ConversationRuntime(
         var capturedMutations = mutationJournal?.Begin(session.Id, turnId);
         IReadOnlyList<FileMutationOperation>? completedMutations = null;
         string? mutationCheckpointId = null;
+        string? savedTurnCheckpointId = null; // set only once this turn's checkpoint is durably stored
         var mutationsPersisted = false;
         try
         {
@@ -301,8 +301,6 @@ public sealed class ConversationRuntime(
                 Usage = turnRunResult.Usage,
                 Verification = turnRunResult.Verification,
             };
-            ConversationHistoryCache.StoreCompletedTurn(workspacePath, session.Id, completedTurn);
-
             await AppendRuntimeEventsAsync(
                 workspacePath,
                 session.Id,
@@ -347,6 +345,7 @@ public sealed class ConversationRuntime(
                 });
 
             await checkpointStore.SaveAsync(workspacePath, checkpoint, cancellationToken).ConfigureAwait(false);
+            savedTurnCheckpointId = checkpointId;
 
             var metadata = CloneMetadata(session.Metadata);
             metadata[LastTurnSequenceKey] = turnSequenceNumber.ToString(CultureInfo.InvariantCulture);
@@ -399,6 +398,10 @@ public sealed class ConversationRuntime(
                 runtimeEvents,
                 cancellationToken).ConfigureAwait(false);
 
+            // Only cache the turn for history once its completion is durably recorded, so the in-process cache
+            // never diverges from the persisted log when a later step fails.
+            ConversationHistoryCache.StoreCompletedTurn(ConversationHistoryCache.Partition(workspacePath, hostContextAccessor.Current, session.Metadata), session.Id, completedTurn);
+
             await sessionStore.SaveAsync(workspacePath, session, cancellationToken).ConfigureAwait(false);
             logger.LogInformation("Completed prompt turn {TurnId} for session {SessionId}.", turnId, session.Id);
 
@@ -438,13 +441,15 @@ public sealed class ConversationRuntime(
         }
         catch (OperationCanceledException exception)
         {
-            if (!mutationsPersisted) session = await PreserveInterruptedMutationsAsync(workspacePath, session, turnId, completedMutations ?? capturedMutations?.ToSnapshot() ?? [], mutationCheckpointId).ConfigureAwait(false);
+            string? preservedCheckpointId = null;
+            if (!mutationsPersisted) (session, preservedCheckpointId) = await PreserveInterruptedMutationsAsync(workspacePath, session, turnId, completedMutations ?? capturedMutations?.ToSnapshot() ?? [], mutationCheckpointId).ConfigureAwait(false);
             session = await PersistTurnFailureAsync(
                 workspacePath,
                 session,
                 turnId,
                 runtimeEvents,
                 CanceledTurnReason,
+                preservedCheckpointId ?? savedTurnCheckpointId,
                 CancellationToken.None).ConfigureAwait(false);
             logger.LogWarning(
                 exception,
@@ -455,13 +460,15 @@ public sealed class ConversationRuntime(
         }
         catch (ProviderExecutionException exception)
         {
-            if (!mutationsPersisted) session = await PreserveInterruptedMutationsAsync(workspacePath, session, turnId, completedMutations ?? capturedMutations?.ToSnapshot() ?? [], mutationCheckpointId).ConfigureAwait(false);
+            string? preservedCheckpointId = null;
+            if (!mutationsPersisted) (session, preservedCheckpointId) = await PreserveInterruptedMutationsAsync(workspacePath, session, turnId, completedMutations ?? capturedMutations?.ToSnapshot() ?? [], mutationCheckpointId).ConfigureAwait(false);
             session = await PersistTurnFailureAsync(
                 workspacePath,
                 session,
                 turnId,
                 runtimeEvents,
                 FormatProviderFailureReason(exception),
+                preservedCheckpointId ?? savedTurnCheckpointId,
                 CancellationToken.None).ConfigureAwait(false);
             logger.LogError(
                 exception,
@@ -473,13 +480,15 @@ public sealed class ConversationRuntime(
         }
         catch (Exception exception)
         {
-            if (!mutationsPersisted) session = await PreserveInterruptedMutationsAsync(workspacePath, session, turnId, completedMutations ?? capturedMutations?.ToSnapshot() ?? [], mutationCheckpointId).ConfigureAwait(false);
+            string? preservedCheckpointId = null;
+            if (!mutationsPersisted) (session, preservedCheckpointId) = await PreserveInterruptedMutationsAsync(workspacePath, session, turnId, completedMutations ?? capturedMutations?.ToSnapshot() ?? [], mutationCheckpointId).ConfigureAwait(false);
             session = await PersistTurnFailureAsync(
                 workspacePath,
                 session,
                 turnId,
                 runtimeEvents,
                 string.IsNullOrWhiteSpace(exception.Message) ? FailedTurnReason : exception.Message,
+                preservedCheckpointId ?? savedTurnCheckpointId,
                 CancellationToken.None).ConfigureAwait(false);
             logger.LogError(
                 exception,
@@ -491,11 +500,15 @@ public sealed class ConversationRuntime(
         finally
         {
             mutationJournal?.End(session.Id, turnId);
-        }
-        }
-        finally
-        {
-            sessionMutex.Release();
+            try
+            {
+                // The turn's final state now includes every concurrent edit; start the next window clean.
+                await SessionUpdateScope.ResetOverlayAsync(fileSystem, storagePathResolver, workspacePath, session.Id, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                logger.LogDebug(exception, "Could not reset the concurrent-edit overlay for session {SessionId}.", session.Id);
+            }
         }
     }
 
@@ -551,17 +564,42 @@ public sealed class ConversationRuntime(
         metadata[SharpClawWorkflowMetadataKeys.CustomCommandName] = definition.Name;
 
         var permission = ClampPermissionModeForCustomCommand(context.PermissionMode, definition.PermissionMode);
-        var contextPrimary = context.PrimaryMode ?? PrimaryMode.Build;
-        var primary = ClampPrimaryModeForCustomCommand(contextPrimary, definition.PrimaryModeOverride);
+        // Consume buffered editor context before choosing the target session: a session the editor selected must
+        // decide both the inherited mode and where the command runs. RunPromptAsync then finds the buffer empty.
+        var enriched = EnrichRequestWithEditorIngress(
+            workspace,
+            new RunPromptRequest(expanded, context.SessionId, workspace, permission, context.OutputFormat, Metadata: metadata));
+        // With no caller-selected mode and no command override, leave the mode unspecified so the session's saved mode applies.
+        // Otherwise clamp against the caller's mode, falling back to the saved session mode, so markdown cannot leave Plan/Research/Spec.
+        var sessionId = enriched.SessionId;
+        PrimaryMode? primary = null;
+        if (context.PrimaryMode is not null || definition.PrimaryModeOverride is not null)
+        {
+            var baseline = context.PrimaryMode;
+            if (baseline is null)
+            {
+                var target = await ResolveSessionAsync(workspace, sessionId, cancellationToken).ConfigureAwait(false);
+                sessionId ??= target?.Id; // Run in the session whose mode was inherited.
+                baseline = GetSavedPrimaryMode(target);
+            }
+
+            primary = ClampPrimaryModeForCustomCommand(baseline ?? PrimaryMode.Build, definition.PrimaryModeOverride);
+            if (context.PrimaryMode is null && primary == (baseline ?? PrimaryMode.Build))
+            {
+                // Nothing to override: leave the mode unspecified so the turn inherits what is saved once it holds the
+                // session lock. Passing the value read here would undo a mode another turn sets in the meantime.
+                primary = null;
+            }
+        }
 
         return await RunPromptAsync(
             new RunPromptRequest(
                 Prompt: expanded,
-                SessionId: context.SessionId,
+                SessionId: sessionId,
                 WorkingDirectory: workspace,
                 PermissionMode: permission,
                 OutputFormat: context.OutputFormat,
-                Metadata: metadata,
+                Metadata: enriched.Metadata,
                 PrimaryMode: primary,
                 AgentId: definition.AgentId,
                 IsInteractive: context.IsInteractive,
@@ -571,488 +609,68 @@ public sealed class ConversationRuntime(
     }
 
     /// <inheritdoc />
-    public async Task<CommandResult> GetStatusAsync(RuntimeCommandContext context, CancellationToken cancellationToken)
-    {
-        using var hostScope = hostContextAccessor.BeginScope(context.HostContext);
-        var input = new OperationalDiagnosticsInput(
-            context.WorkingDirectory,
-            context.Model,
-            context.PermissionMode,
-            context.OutputFormat,
-            context.PrimaryMode,
-            context.ApprovalSettings);
-        var report = await operationalDiagnostics
-            .BuildStatusReportAsync(input, cancellationToken)
-            .ConfigureAwait(false);
-        var payload = JsonSerializer.Serialize(report, ProtocolJsonContext.Default.RuntimeStatusReport);
-        var message = FormatStatusMessage(report);
-
-        return new CommandResult(
-            Succeeded: true,
-            ExitCode: 0,
-            OutputFormat: context.OutputFormat,
-            Message: message,
-            DataJson: payload);
-    }
+    public Task<CommandResult> GetStatusAsync(RuntimeCommandContext context, CancellationToken cancellationToken)
+        => diagnosticsCommands.GetStatusAsync(context, cancellationToken);
 
     /// <inheritdoc />
-    public async Task<CommandResult> RunDoctorAsync(RuntimeCommandContext context, CancellationToken cancellationToken)
-    {
-        using var hostScope = hostContextAccessor.BeginScope(context.HostContext);
-        var input = new OperationalDiagnosticsInput(
-            context.WorkingDirectory,
-            context.Model,
-            context.PermissionMode,
-            context.OutputFormat,
-            context.PrimaryMode,
-            context.ApprovalSettings);
-        var report = await operationalDiagnostics.RunDoctorAsync(input, cancellationToken).ConfigureAwait(false);
-        var payload = JsonSerializer.Serialize(report, ProtocolJsonContext.Default.DoctorReport);
-        var exitCode = report.OverallStatus == OperationalCheckStatus.Error ? 1 : 0;
-        var message = FormatDoctorMessage(report);
-
-        return new CommandResult(
-            Succeeded: exitCode == 0,
-            ExitCode: exitCode,
-            OutputFormat: context.OutputFormat,
-            Message: message,
-            DataJson: payload);
-    }
+    public Task<CommandResult> RunDoctorAsync(RuntimeCommandContext context, CancellationToken cancellationToken)
+        => diagnosticsCommands.RunDoctorAsync(context, cancellationToken);
 
     /// <inheritdoc />
-    public async Task<CommandResult> InspectSessionAsync(string? sessionId, RuntimeCommandContext context, CancellationToken cancellationToken)
-    {
-        using var hostScope = hostContextAccessor.BeginScope(context.HostContext);
-        var input = new OperationalDiagnosticsInput(
-            context.WorkingDirectory,
-            context.Model,
-            context.PermissionMode,
-            context.OutputFormat,
-            context.PrimaryMode,
-            context.ApprovalSettings);
-        var inspection = await operationalDiagnostics
-            .InspectSessionAsync(sessionId, input, cancellationToken)
-            .ConfigureAwait(false);
-        if (inspection is null)
-        {
-            return new CommandResult(
-                Succeeded: false,
-                ExitCode: 1,
-                OutputFormat: context.OutputFormat,
-                Message: "No matching session found.",
-                DataJson: null);
-        }
-
-        var payload = JsonSerializer.Serialize(inspection, ProtocolJsonContext.Default.SessionInspectionReport);
-        var message =
-            $"{inspection.Session.Id} ({inspection.Session.State}) · {inspection.PersistedEventCount} persisted events";
-
-        return new CommandResult(
-            Succeeded: true,
-            ExitCode: 0,
-            OutputFormat: context.OutputFormat,
-            Message: message,
-            DataJson: payload);
-    }
+    public Task<CommandResult> InspectSessionAsync(string? sessionId, RuntimeCommandContext context, CancellationToken cancellationToken)
+        => diagnosticsCommands.InspectSessionAsync(sessionId, context, cancellationToken);
 
     /// <inheritdoc />
-    public async Task<CommandResult> ForkSessionAsync(
-        string? sourceSessionId,
-        RuntimeCommandContext context,
-        CancellationToken cancellationToken)
-    {
-        using var hostScope = hostContextAccessor.BeginScope(context.HostContext);
-        try
-        {
-            var child = await ForkSessionAsync(NormalizeWorkspacePath(context.WorkingDirectory), sourceSessionId, cancellationToken)
-                .ConfigureAwait(false);
-            var payload = JsonSerializer.Serialize(child, ProtocolJsonContext.Default.ConversationSession);
-            return new CommandResult(
-                true,
-                0,
-                context.OutputFormat,
-                $"Forked session {child.Id} from '{child.Metadata?.GetValueOrDefault(SharpClawWorkflowMetadataKeys.ParentSessionId) ?? "?"}'.",
-                payload);
-        }
-        catch (Exception ex)
-        {
-            return new CommandResult(false, 1, context.OutputFormat, ex.Message, null);
-        }
-    }
+    public Task<CommandResult> ForkSessionAsync(string? sourceSessionId, RuntimeCommandContext context, CancellationToken cancellationToken)
+        => sessionAdminCommands.ForkSessionAsync(sourceSessionId, context, cancellationToken);
 
     /// <inheritdoc />
-    public async Task<CommandResult> ExportSessionAsync(
-        string? sessionId,
-        SessionExportFormat format,
-        string? outputFilePath,
-        RuntimeCommandContext context,
-        CancellationToken cancellationToken)
-    {
-        using var hostScope = hostContextAccessor.BeginScope(context.HostContext);
-        try
-        {
-            var workspace = NormalizeWorkspacePath(context.WorkingDirectory);
-            var (document, ext) = await sessionExportService
-                .BuildDocumentAsync(workspace, sessionId, format, cancellationToken)
-                .ConfigureAwait(false);
-
-            var exportsDir = storagePathResolver.GetExportsRoot(workspace);
-            fileSystem.CreateDirectory(exportsDir);
-            var fileName =
-                $"{document.Session.Id}-{document.ExportedAtUtc:yyyyMMddTHHmmss}.{ext}";
-            var targetPath = string.IsNullOrWhiteSpace(outputFilePath)
-                ? pathService.Combine(exportsDir, fileName)
-                : pathService.GetFullPath(outputFilePath);
-
-            var text = format == SessionExportFormat.Json
-                ? JsonSerializer.Serialize(document, ProtocolJsonContext.Default.SessionExportDocument)
-                : sessionExportService.RenderMarkdown(document);
-
-            await fileSystem.WriteAllTextAsync(targetPath, text, cancellationToken).ConfigureAwait(false);
-
-            return new CommandResult(
-                true,
-                0,
-                context.OutputFormat,
-                $"Exported session to '{targetPath}'.",
-                JsonSerializer.Serialize(
-                    new Dictionary<string, string> { ["path"] = targetPath, ["format"] = ext },
-                    ProtocolJsonContext.Default.DictionaryStringString));
-        }
-        catch (Exception ex)
-        {
-            return new CommandResult(false, 1, context.OutputFormat, ex.Message, null);
-        }
-    }
+    public Task<CommandResult> ExportSessionAsync(string? sessionId, SessionExportFormat format, string? outputFilePath, RuntimeCommandContext context, CancellationToken cancellationToken)
+        => sessionAdminCommands.ExportSessionAsync(sessionId, format, outputFilePath, context, cancellationToken);
 
     /// <inheritdoc />
-    public async Task<CommandResult> UndoAsync(string? sessionId, RuntimeCommandContext context, CancellationToken cancellationToken)
-    {
-        using var hostScope = hostContextAccessor.BeginScope(context.HostContext);
-        try
-        {
-            var workspace = NormalizeWorkspacePath(context.WorkingDirectory);
-            var sid = await ResolveCommandSessionIdAsync(workspace, sessionId, context.SessionId, cancellationToken).ConfigureAwait(false);
-            if (string.IsNullOrWhiteSpace(sid))
-            {
-                return new CommandResult(false, 1, context.OutputFormat, "No session resolved for undo.", null);
-            }
-
-            var result = await checkpointMutationCoordinator
-                .TryUndoAsync(
-                    workspace,
-                    sid,
-                    cancellationToken,
-                    operation => ExecuteWithSessionLockAsync(workspace, sid, operation, cancellationToken))
-                .ConfigureAwait(false);
-            var payload = JsonSerializer.Serialize(result, ProtocolJsonContext.Default.UndoRedoActionResult);
-            return new CommandResult(result.Succeeded, result.Succeeded ? 0 : 1, context.OutputFormat, result.Message, payload);
-        }
-        catch (Exception ex)
-        {
-            return new CommandResult(false, 1, context.OutputFormat, ex.Message, null);
-        }
-    }
+    public Task<CommandResult> UndoAsync(string? sessionId, RuntimeCommandContext context, CancellationToken cancellationToken)
+        => sessionAdminCommands.UndoAsync(sessionId, context, cancellationToken);
 
     /// <inheritdoc />
-    public async Task<CommandResult> RedoAsync(string? sessionId, RuntimeCommandContext context, CancellationToken cancellationToken)
-    {
-        using var hostScope = hostContextAccessor.BeginScope(context.HostContext);
-        try
-        {
-            var workspace = NormalizeWorkspacePath(context.WorkingDirectory);
-            var sid = await ResolveCommandSessionIdAsync(workspace, sessionId, context.SessionId, cancellationToken).ConfigureAwait(false);
-            if (string.IsNullOrWhiteSpace(sid))
-            {
-                return new CommandResult(false, 1, context.OutputFormat, "No session resolved for redo.", null);
-            }
-
-            var result = await checkpointMutationCoordinator
-                .TryRedoAsync(
-                    workspace,
-                    sid,
-                    cancellationToken,
-                    operation => ExecuteWithSessionLockAsync(workspace, sid, operation, cancellationToken))
-                .ConfigureAwait(false);
-            var payload = JsonSerializer.Serialize(result, ProtocolJsonContext.Default.UndoRedoActionResult);
-            return new CommandResult(result.Succeeded, result.Succeeded ? 0 : 1, context.OutputFormat, result.Message, payload);
-        }
-        catch (Exception ex)
-        {
-            return new CommandResult(false, 1, context.OutputFormat, ex.Message, null);
-        }
-    }
+    public Task<CommandResult> RedoAsync(string? sessionId, RuntimeCommandContext context, CancellationToken cancellationToken)
+        => sessionAdminCommands.RedoAsync(sessionId, context, cancellationToken);
 
     /// <inheritdoc />
-    public async Task<CommandResult> ExportPortableSessionBundleAsync(
-        string? sessionId,
-        string? outputZipPath,
-        RuntimeCommandContext context,
-        CancellationToken cancellationToken)
-    {
-        using var hostScope = hostContextAccessor.BeginScope(context.HostContext);
-        try
-        {
-            var workspace = NormalizeWorkspacePath(context.WorkingDirectory);
-            var path = await portableSessionBundleService
-                .CreateBundleZipAsync(workspace, sessionId, outputZipPath, cancellationToken)
-                .ConfigureAwait(false);
-            return new CommandResult(
-                true,
-                0,
-                context.OutputFormat,
-                $"Portable bundle written to '{path}'.",
-                JsonSerializer.Serialize(
-                    new Dictionary<string, string> { ["path"] = path },
-                    ProtocolJsonContext.Default.DictionaryStringString));
-        }
-        catch (Exception ex)
-        {
-            return new CommandResult(false, 1, context.OutputFormat, ex.Message, null);
-        }
-    }
+    public Task<CommandResult> ExportPortableSessionBundleAsync(string? sessionId, string? outputZipPath, RuntimeCommandContext context, CancellationToken cancellationToken)
+        => sessionAdminCommands.ExportPortableSessionBundleAsync(sessionId, outputZipPath, context, cancellationToken);
 
     /// <inheritdoc />
-    public async Task<CommandResult> ImportPortableSessionBundleAsync(
-        string bundleZipPath,
-        bool replaceExisting,
-        bool attachAfterImport,
-        RuntimeCommandContext context,
-        CancellationToken cancellationToken)
-    {
-        using var hostScope = hostContextAccessor.BeginScope(context.HostContext);
-        try
-        {
-            var workspace = NormalizeWorkspacePath(context.WorkingDirectory);
-            var zip = pathService.GetFullPath(bundleZipPath);
-            var result = await portableSessionBundleService
-                .ImportBundleZipAsync(workspace, zip, replaceExisting, cancellationToken)
-                .ConfigureAwait(false);
-            if (attachAfterImport)
-            {
-                await sessionCoordinator.AttachSessionAsync(workspace, result.SessionId, cancellationToken).ConfigureAwait(false);
-            }
-
-            var message = attachAfterImport
-                ? $"Imported session '{result.SessionId}' and attached it for this workspace."
-                : $"Imported session '{result.SessionId}'.";
-            var payload = JsonSerializer.Serialize(result, ProtocolJsonContext.Default.PortableBundleImportResult);
-            return new CommandResult(true, 0, context.OutputFormat, message, payload);
-        }
-        catch (Exception ex)
-        {
-            return new CommandResult(false, 1, context.OutputFormat, ex.Message, null);
-        }
-    }
+    public Task<CommandResult> ImportPortableSessionBundleAsync(string bundleZipPath, bool replaceExisting, bool attachAfterImport, RuntimeCommandContext context, CancellationToken cancellationToken)
+        => sessionAdminCommands.ImportPortableSessionBundleAsync(bundleZipPath, replaceExisting, attachAfterImport, context, cancellationToken);
 
     /// <inheritdoc />
-    public async Task<CommandResult> ListSessionsAsync(RuntimeCommandContext context, CancellationToken cancellationToken)
-    {
-        using var hostScope = hostContextAccessor.BeginScope(context.HostContext);
-        try
-        {
-            var workspace = NormalizeWorkspacePath(context.WorkingDirectory);
-            var rows = await sessionCoordinator.ListSessionsAsync(workspace, cancellationToken).ConfigureAwait(false);
-            var payload = JsonSerializer.Serialize(rows, ProtocolJsonContext.Default.ListSessionSummaryRow);
-            return new CommandResult(true, 0, context.OutputFormat, $"{rows.Count} session(s).", payload);
-        }
-        catch (Exception ex)
-        {
-            return new CommandResult(false, 1, context.OutputFormat, ex.Message, null);
-        }
-    }
+    public Task<CommandResult> ListSessionsAsync(RuntimeCommandContext context, CancellationToken cancellationToken)
+        => sessionAdminCommands.ListSessionsAsync(context, cancellationToken);
 
     /// <inheritdoc />
-    public async Task<CommandResult> AttachSessionAsync(string sessionId, RuntimeCommandContext context, CancellationToken cancellationToken)
-    {
-        using var hostScope = hostContextAccessor.BeginScope(context.HostContext);
-        try
-        {
-            var workspace = NormalizeWorkspacePath(context.WorkingDirectory);
-            await sessionCoordinator.AttachSessionAsync(workspace, sessionId, cancellationToken).ConfigureAwait(false);
-            return new CommandResult(
-                true,
-                0,
-                context.OutputFormat,
-                $"Attached session '{sessionId}' for workspace prompts.",
-                JsonSerializer.Serialize(
-                    new Dictionary<string, string> { ["sessionId"] = sessionId },
-                    ProtocolJsonContext.Default.DictionaryStringString));
-        }
-        catch (Exception ex)
-        {
-            return new CommandResult(false, 1, context.OutputFormat, ex.Message, null);
-        }
-    }
+    public Task<CommandResult> AttachSessionAsync(string sessionId, RuntimeCommandContext context, CancellationToken cancellationToken)
+        => sessionAdminCommands.AttachSessionAsync(sessionId, context, cancellationToken);
 
     /// <inheritdoc />
-    public async Task<CommandResult> DetachSessionAsync(RuntimeCommandContext context, CancellationToken cancellationToken)
-    {
-        using var hostScope = hostContextAccessor.BeginScope(context.HostContext);
-        try
-        {
-            var workspace = NormalizeWorkspacePath(context.WorkingDirectory);
-            await sessionCoordinator.DetachSessionAsync(workspace, cancellationToken).ConfigureAwait(false);
-            return new CommandResult(true, 0, context.OutputFormat, "Detached explicit workspace session.", null);
-        }
-        catch (Exception ex)
-        {
-            return new CommandResult(false, 1, context.OutputFormat, ex.Message, null);
-        }
-    }
+    public Task<CommandResult> DetachSessionAsync(RuntimeCommandContext context, CancellationToken cancellationToken)
+        => sessionAdminCommands.DetachSessionAsync(context, cancellationToken);
 
     /// <inheritdoc />
-    public async Task<CommandResult> ShareSessionAsync(string? sessionId, RuntimeCommandContext context, CancellationToken cancellationToken)
-    {
-        using var hostScope = hostContextAccessor.BeginScope(context.HostContext);
-        try
-        {
-            var workspace = NormalizeWorkspacePath(context.WorkingDirectory);
-            var sid = await ResolveCommandSessionIdAsync(workspace, sessionId, context.SessionId, cancellationToken).ConfigureAwait(false);
-            if (string.IsNullOrWhiteSpace(sid))
-            {
-                return new CommandResult(false, 1, context.OutputFormat, "No session resolved for sharing.", null);
-            }
-
-            var share = await ExecuteWithSessionLockAsync(
-                    workspace,
-                    sid,
-                    ct => shareSessionService.CreateShareAsync(workspace, sid, ct),
-                    cancellationToken)
-                .ConfigureAwait(false);
-            var payload = JsonSerializer.Serialize(share, ProtocolJsonContext.Default.ShareSessionRecord);
-            return new CommandResult(true, 0, context.OutputFormat, $"Shared session '{sid}' at {share.Url}.", payload);
-        }
-        catch (Exception ex)
-        {
-            return new CommandResult(false, 1, context.OutputFormat, ex.Message, null);
-        }
-    }
+    public Task<CommandResult> ShareSessionAsync(string? sessionId, RuntimeCommandContext context, CancellationToken cancellationToken)
+        => sessionAdminCommands.ShareSessionAsync(sessionId, context, cancellationToken);
 
     /// <inheritdoc />
-    public async Task<CommandResult> UnshareSessionAsync(string? sessionId, RuntimeCommandContext context, CancellationToken cancellationToken)
-    {
-        using var hostScope = hostContextAccessor.BeginScope(context.HostContext);
-        try
-        {
-            var workspace = NormalizeWorkspacePath(context.WorkingDirectory);
-            var sid = await ResolveCommandSessionIdAsync(workspace, sessionId, context.SessionId, cancellationToken).ConfigureAwait(false);
-            if (string.IsNullOrWhiteSpace(sid))
-            {
-                return new CommandResult(false, 1, context.OutputFormat, "No session resolved for unshare.", null);
-            }
-
-            var removed = await ExecuteWithSessionLockAsync(
-                    workspace,
-                    sid,
-                    ct => shareSessionService.RemoveShareAsync(workspace, sid, ct),
-                    cancellationToken)
-                .ConfigureAwait(false);
-            return new CommandResult(
-                removed,
-                removed ? 0 : 1,
-                context.OutputFormat,
-                removed ? $"Removed share for session '{sid}'." : $"Session '{sid}' is not currently shared.",
-                null);
-        }
-        catch (Exception ex)
-        {
-            return new CommandResult(false, 1, context.OutputFormat, ex.Message, null);
-        }
-    }
+    public Task<CommandResult> UnshareSessionAsync(string? sessionId, RuntimeCommandContext context, CancellationToken cancellationToken)
+        => sessionAdminCommands.UnshareSessionAsync(sessionId, context, cancellationToken);
 
     /// <inheritdoc />
-    public async Task<CommandResult> CompactSessionAsync(string? sessionId, RuntimeCommandContext context, CancellationToken cancellationToken)
-    {
-        using var hostScope = hostContextAccessor.BeginScope(context.HostContext);
-        try
-        {
-            var workspace = NormalizeWorkspacePath(context.WorkingDirectory);
-            var sid = await ResolveCommandSessionIdAsync(workspace, sessionId, context.SessionId, cancellationToken).ConfigureAwait(false);
-            if (string.IsNullOrWhiteSpace(sid))
-            {
-                return new CommandResult(false, 1, context.OutputFormat, "No session resolved for compaction.", null);
-            }
-
-            var result = await ExecuteWithSessionLockAsync(
-                    workspace,
-                    sid,
-                    ct => conversationCompactionService.CompactAsync(workspace, sid, ct),
-                    cancellationToken)
-                .ConfigureAwait(false);
-            var payload = JsonSerializer.Serialize(result.Session, ProtocolJsonContext.Default.ConversationSession);
-            return new CommandResult(true, 0, context.OutputFormat, result.Summary, payload);
-        }
-        catch (Exception ex)
-        {
-            return new CommandResult(false, 1, context.OutputFormat, ex.Message, null);
-        }
-    }
+    public Task<CommandResult> CompactSessionAsync(string? sessionId, RuntimeCommandContext context, CancellationToken cancellationToken)
+        => sessionAdminCommands.CompactSessionAsync(sessionId, context, cancellationToken);
 
     /// <inheritdoc />
-    public async Task<ConversationSession> ForkSessionAsync(string workspacePath, string? sourceSessionId, CancellationToken cancellationToken)
-    {
-        var normalized = NormalizeWorkspacePath(workspacePath);
-        var parent = string.IsNullOrWhiteSpace(sourceSessionId)
-            ? await sessionStore.GetLatestAsync(normalized, cancellationToken).ConfigureAwait(false)
-            : await sessionStore.GetByIdAsync(normalized, sourceSessionId, cancellationToken).ConfigureAwait(false);
-        if (parent is null)
-        {
-            throw new InvalidOperationException("Source session was not found.");
-        }
-
-        var events = await eventStore.ReadAllAsync(normalized, parent.Id, cancellationToken).ConfigureAwait(false);
-        var summary = BuildForkHistorySummary(events);
-
-        fileSystem.CreateDirectory(storagePathResolver.GetSharpClawRoot(normalized));
-
-        var childId = CreateIdentifier("session");
-        var md = CloneMetadata(parent.Metadata);
-        md.Remove(SharpClawWorkflowMetadataKeys.UndoRedoStateJson);
-        md.Remove(CheckpointMutationCoordinator.PartialMutationKey);
-        md[SharpClawWorkflowMetadataKeys.ParentSessionId] = parent.Id;
-        md[SharpClawWorkflowMetadataKeys.ForkedAtUtc] = systemClock.UtcNow.ToString("O", CultureInfo.InvariantCulture);
-        md[SharpClawWorkflowMetadataKeys.ForkHistorySummary] = summary;
-        md[LastTurnSequenceKey] = "0";
-
-        var child = new ConversationSession(
-            Id: childId,
-            Title: $"Fork of {parent.Id[..Math.Min(8, parent.Id.Length)]}",
-            State: SessionLifecycleState.Created,
-            PermissionMode: parent.PermissionMode,
-            OutputFormat: parent.OutputFormat,
-            WorkingDirectory: normalized,
-            RepositoryRoot: normalized,
-            CreatedAtUtc: systemClock.UtcNow,
-            UpdatedAtUtc: systemClock.UtcNow,
-            ActiveTurnId: null,
-            LastCheckpointId: null,
-            Metadata: md);
-
-        await sessionStore.SaveAsync(normalized, child, cancellationToken).ConfigureAwait(false);
-
-        await eventPublisher.PublishAsync(
-            new SessionForkedEvent(
-                EventId: CreateIdentifier("event"),
-                SessionId: childId,
-                TurnId: null,
-                OccurredAtUtc: systemClock.UtcNow,
-                ParentSessionId: parent.Id,
-                ChildSessionId: childId,
-                ForkedFromCheckpointId: parent.LastCheckpointId),
-            new RuntimeEventPublishOptions(normalized, childId, PersistToSessionStore: true),
-            cancellationToken).ConfigureAwait(false);
-
-        return child;
-    }
-
-    private static string BuildForkHistorySummary(IReadOnlyList<RuntimeEvent> events)
-    {
-        var completedTurns = events.OfType<TurnCompletedEvent>().Count();
-        return completedTurns == 0
-            ? "Forked from parent session (no completed turns in persisted event log)."
-            : $"Forked from parent session with {completedTurns} completed turn(s) in the persisted log.";
-    }
+    public Task<ConversationSession> ForkSessionAsync(string workspacePath, string? sourceSessionId, CancellationToken cancellationToken)
+        => sessionAdminCommands.ForkSessionAsync(workspacePath, sourceSessionId, cancellationToken);
 
     private async Task<ConversationSession> EnsurePrimaryModePersistedAsync(
         string workspacePath,
@@ -1144,47 +762,24 @@ public sealed class ConversationRuntime(
         return updated;
     }
 
-    private static string FormatDoctorMessage(DoctorReport report)
-        => string.Join(
-            Environment.NewLine,
-            report.Checks.Select(static c =>
-            {
-                var detail = string.IsNullOrWhiteSpace(c.Detail) ? string.Empty : $" — {c.Detail}";
-                return $"[{c.Status}] {c.Id}: {c.Summary}{detail}";
-            }));
-
-    private static string FormatStatusMessage(RuntimeStatusReport report)
-    {
-        var sessionLabel = report.LatestSessionId is null
-            ? "no session"
-            : $"{report.LatestSessionId} ({report.LatestSessionState})";
-        var approvalLabel = report.ApprovalSettings is null
-            ? "manual approvals"
-            : report.ApprovalSettings.AutoApproveScopes.Count == 0
-                ? "manual approvals"
-                : report.ApprovalSettings.AutoApproveBudget is { } budget
-                    ? $"auto-approve {string.Join(',', report.ApprovalSettings.AutoApproveScopes)} (budget {budget})"
-                    : $"auto-approve {string.Join(',', report.ApprovalSettings.AutoApproveScopes)}";
-        var headline =
-            $"Ready · {report.WorkspaceRoot} · model {report.SelectedModel} · mode {report.PrimaryMode} · approvals {approvalLabel} · latest {sessionLabel} · "
-            + $"MCP {report.McpReadyCount}/{report.McpServerCount} · plugins {report.PluginEnabledCount}/{report.PluginInstalledCount} · "
-            + $"LSP {report.LspServerCount} · diagnostics {report.DiagnosticsErrorCount} error(s), {report.DiagnosticsWarningCount} warning(s)";
-        var notable = report.Checks.FirstOrDefault(static c
-            => c.Status is not OperationalCheckStatus.Ok and not OperationalCheckStatus.Skipped);
-        return notable is null ? headline : $"{headline}{Environment.NewLine}[{notable.Status}] {notable.Id}: {notable.Summary}";
-    }
-
     private static string FormatProviderFailureReason(ProviderExecutionException exception)
         => $"Provider failure ({exception.Kind}): {exception.Message}";
 
-    private async Task<ConversationSession?> ResolveSessionAsync(string workspacePath, RunPromptRequest request, CancellationToken cancellationToken)
+    private static PrimaryMode? GetSavedPrimaryMode(ConversationSession? session)
+        => session?.Metadata is not null
+            && session.Metadata.TryGetValue(SharpClawWorkflowMetadataKeys.PrimaryMode, out var savedMode)
+            && Enum.TryParse<PrimaryMode>(savedMode, true, out var persistedMode) && Enum.IsDefined(persistedMode)
+                ? persistedMode
+                : null;
+
+    private async Task<ConversationSession?> ResolveSessionAsync(string workspacePath, string? sessionId, CancellationToken cancellationToken)
     {
-        if (!string.IsNullOrWhiteSpace(request.SessionId))
+        if (!string.IsNullOrWhiteSpace(sessionId))
         {
-            var resolvedSession = await sessionStore.GetByIdAsync(workspacePath, request.SessionId, cancellationToken).ConfigureAwait(false);
+            var resolvedSession = await GetSessionAsync(workspacePath, sessionId, cancellationToken).ConfigureAwait(false);
             if (resolvedSession is null)
             {
-                throw new InvalidOperationException($"Session '{request.SessionId}' was not found in workspace '{workspacePath}'.");
+                throw new InvalidOperationException($"Session '{sessionId}' was not found in workspace '{workspacePath}'.");
             }
 
             return resolvedSession;
@@ -1195,7 +790,7 @@ public sealed class ConversationRuntime(
             .ConfigureAwait(false);
         if (!string.IsNullOrWhiteSpace(attachedId))
         {
-            var attached = await sessionStore.GetByIdAsync(workspacePath, attachedId, cancellationToken).ConfigureAwait(false);
+            var attached = await GetSessionAsync(workspacePath, attachedId, cancellationToken).ConfigureAwait(false);
             if (attached is not null)
             {
                 return attached;
@@ -1272,16 +867,52 @@ public sealed class ConversationRuntime(
         }
     }
 
-    private async Task<ConversationSession> PreserveInterruptedMutationsAsync(string workspacePath, ConversationSession session, string turnId, IReadOnlyList<FileMutationOperation> operations, string? checkpointId)
+    /// <summary>
+    /// Records edits from an interrupted turn. Also returns the id of a checkpoint that preservation stored, even
+    /// if a later step failed, so the failure save can reference it rather than an older durable checkpoint.
+    /// </summary>
+    private async Task<(ConversationSession Session, string? SavedCheckpointId)> PreserveInterruptedMutationsAsync(string workspacePath, ConversationSession session, string turnId, IReadOnlyList<FileMutationOperation> operations, string? checkpointId)
     {
-        if (operations.Count == 0) return session;
+        if (operations.Count == 0) return (session, null);
+        var saved = new StrongBox<string?>();
+        try
+        {
+            var preserved = await PreserveInterruptedMutationsCoreAsync(workspacePath, session, turnId, operations, checkpointId, saved).ConfigureAwait(false);
+            return (preserved, saved.Value);
+        }
+        catch (Exception exception)
+        {
+            // Runs inside failure handlers: it must never prevent the turn failure from being persisted.
+            logger.LogError(exception, "Failed to preserve interrupted edits for session {SessionId}, turn {TurnId}.", session.Id, turnId);
+
+            // Preservation may have saved recovery metadata (checkpoint, mutation set) before failing, e.g. while
+            // publishing the recorded event. Continue from the durable snapshot so the failure save keeps it.
+            try
+            {
+                using var reread = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                return (await sessionStore.GetByIdAsync(workspacePath, session.Id, reread.Token).ConfigureAwait(false) ?? session, saved.Value);
+            }
+            catch (Exception rereadException)
+            {
+                logger.LogDebug(rereadException, "Could not re-read session {SessionId} after a preservation failure.", session.Id);
+                return (session, saved.Value);
+            }
+        }
+    }
+
+    private async Task<ConversationSession> PreserveInterruptedMutationsCoreAsync(string workspacePath, ConversationSession session, string turnId, IReadOnlyList<FileMutationOperation> operations, string? checkpointId, StrongBox<string?> saved)
+    {
         using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var latest = await sessionStore.GetByIdAsync(workspacePath, session.Id, cleanup.Token).ConfigureAwait(false) ?? session;
         var id = checkpointId ?? CreateIdentifier("checkpoint");
-        if (mutationSets is not null && await mutationSets.GetAsync(workspacePath, session.Id, id, cleanup.Token).ConfigureAwait(false) is not null) return latest;
+        if (mutationSets is not null && await mutationSets.GetAsync(workspacePath, session.Id, id, cleanup.Token).ConfigureAwait(false) is not null)
+        {
+            return latest; // already recorded; the turn's own checkpoint id, if saved, is passed separately
+        }
         var checkpoint = new RuntimeCheckpoint(id, session.Id, turnId, systemClock.UtcNow, "Recoverable edits from an interrupted turn.",
             pathService.Combine(".sharpclaw", "sessions", session.Id, "checkpoints", id + ".json"), "Inspect or undo the recorded edits before continuing.", new Dictionary<string, string> { ["interrupted"] = "true" });
         await checkpointStore.SaveAsync(workspacePath, checkpoint, cleanup.Token).ConfigureAwait(false);
+        saved.Value = id;
         latest = latest with { LastCheckpointId = id };
         return await checkpointMutationCoordinator.ApplyRecordedMutationsAsync(workspacePath, latest, turnId, id, operations, cleanup.Token).ConfigureAwait(false);
     }
@@ -1324,29 +955,27 @@ public sealed class ConversationRuntime(
             collectedEvents,
             cancellationToken).ConfigureAwait(false);
 
+        // Persist each run of streamed deltas in one append; a delta-per-write costs a lock, open, and flush per chunk.
+        var pendingDeltas = new List<RuntimeEvent>();
         foreach (var providerEvent in turnRunResult.ProviderEvents ?? [])
         {
-            if (!providerEvent.IsTerminal && !string.IsNullOrWhiteSpace(providerEvent.Content))
+            if (!providerEvent.IsTerminal && !string.IsNullOrEmpty(providerEvent.Content))
             {
-                await AppendEventAsync(
-                    workspacePath,
-                    sessionId,
-                    new ProviderDeltaEvent(
-                        EventId: CreateIdentifier("event"),
-                        SessionId: sessionId,
-                        TurnId: turnId,
-                        OccurredAtUtc: providerEvent.CreatedAtUtc,
-                        ProviderName: providerRequest.ProviderName,
-                        Model: providerRequest.Model,
-                        ProviderEventId: providerEvent.Id,
-                        Kind: providerEvent.Kind,
-                        Content: providerEvent.Content),
-                    collectedEvents,
-                    cancellationToken).ConfigureAwait(false);
+                pendingDeltas.Add(new ProviderDeltaEvent(
+                    EventId: CreateIdentifier("event"),
+                    SessionId: sessionId,
+                    TurnId: turnId,
+                    OccurredAtUtc: providerEvent.CreatedAtUtc,
+                    ProviderName: providerRequest.ProviderName,
+                    Model: providerRequest.Model,
+                    ProviderEventId: providerEvent.Id,
+                    Kind: providerEvent.Kind,
+                    Content: providerEvent.Content));
             }
 
             if (providerEvent.IsTerminal)
             {
+                await FlushDeltaEventsAsync(workspacePath, sessionId, pendingDeltas, collectedEvents, cancellationToken).ConfigureAwait(false);
                 await AppendEventAsync(
                     workspacePath,
                     sessionId,
@@ -1364,6 +993,30 @@ public sealed class ConversationRuntime(
                     cancellationToken).ConfigureAwait(false);
             }
         }
+
+        await FlushDeltaEventsAsync(workspacePath, sessionId, pendingDeltas, collectedEvents, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Publishes buffered delta events as one batch. Deltas never trigger hooks, so none are dispatched.</summary>
+    private async Task FlushDeltaEventsAsync(string workspacePath, string sessionId, List<RuntimeEvent> pendingDeltas, List<RuntimeEvent> collectedEvents, CancellationToken cancellationToken)
+    {
+        if (pendingDeltas.Count == 0)
+        {
+            return;
+        }
+
+        await eventPublisher
+            .PublishRangeAsync(
+                pendingDeltas.ToArray(),
+                new RuntimeEventPublishOptions(
+                    workspacePath,
+                    sessionId,
+                    PersistToSessionStore: true,
+                    ThrowIfPersistenceFails: true),
+                cancellationToken)
+            .ConfigureAwait(false);
+        collectedEvents.AddRange(pendingDeltas);
+        pendingDeltas.Clear();
     }
 
     private async Task<ConversationSession> EnsureRecoverableFromFailedForPromptAsync(
@@ -1411,6 +1064,7 @@ public sealed class ConversationRuntime(
         string turnId,
         List<RuntimeEvent> collectedEvents,
         string? reason,
+        string? turnCheckpointId,
         CancellationToken cancellationToken)
     {
         if (session.State == SessionLifecycleState.Archived)
@@ -1425,8 +1079,12 @@ public sealed class ConversationRuntime(
         var failedState = stateMachine.Transition(session.State, RuntimeLifecycleTransition.Fail);
         var failedAtUtc = systemClock.UtcNow;
         var stateBeforeFailure = session.State;
-        var updatedSession = session with
+        var merged = await MergeDurableRecoveryStateAsync(workspacePath, session).ConfigureAwait(false);
+        var updatedSession = merged with
         {
+            // A checkpoint this turn stored is the newest one, even when preservation fell back to an older
+            // durable snapshot or the stored snapshot could not be re-read.
+            LastCheckpointId = turnCheckpointId ?? merged.LastCheckpointId,
             State = failedState,
             UpdatedAtUtc = failedAtUtc,
             ActiveTurnId = null,
@@ -1450,32 +1108,44 @@ public sealed class ConversationRuntime(
         return updatedSession;
     }
 
-    private async Task<string?> ResolveCommandSessionIdAsync(
-        string workspacePath,
-        string? explicitSessionId,
-        string? contextSessionId,
-        CancellationToken cancellationToken)
+    /// <summary>
+    /// Failure handling may run with an in-memory session that predates recovery data already made durable
+    /// (recorded mutation sets, partial-undo markers, checkpoints). Carry that state over from the stored
+    /// snapshot so recording the failure never hides recoverable edits from undo.
+    /// </summary>
+    private async Task<ConversationSession> MergeDurableRecoveryStateAsync(string workspacePath, ConversationSession session)
     {
-        if (!string.IsNullOrWhiteSpace(explicitSessionId))
+        ConversationSession? durable;
+        try
         {
-            return explicitSessionId;
+            using var reread = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            durable = await sessionStore.GetByIdAsync(workspacePath, session.Id, reread.Token).ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            logger.LogWarning(exception, "Could not re-read session {SessionId} before recording a turn failure.", session.Id);
+            return session;
         }
 
-        if (!string.IsNullOrWhiteSpace(contextSessionId))
+        if (durable?.Metadata is null)
         {
-            return contextSessionId;
+            return session;
         }
 
-        var attached = await workspaceSessionAttachmentStore
-            .GetAttachedSessionIdAsync(workspacePath, cancellationToken)
-            .ConfigureAwait(false);
-        if (!string.IsNullOrWhiteSpace(attached))
+        var metadata = CloneMetadata(session.Metadata);
+        foreach (var key in new[] { SharpClawWorkflowMetadataKeys.UndoRedoStateJson, CheckpointMutationCoordinator.PartialMutationKey })
         {
-            return attached;
+            if (durable.Metadata.TryGetValue(key, out var value))
+            {
+                metadata[key] = value;
+            }
         }
 
-        var latest = await sessionStore.GetLatestAsync(workspacePath, cancellationToken).ConfigureAwait(false);
-        return latest?.Id;
+        return session with
+        {
+            Metadata = metadata,
+            LastCheckpointId = durable.LastCheckpointId ?? session.LastCheckpointId,
+        };
     }
 
     private async Task<RunPromptRequest> ApplyAgentAndConfigDefaultsAsync(
@@ -1579,81 +1249,6 @@ public sealed class ConversationRuntime(
     private string NormalizeWorkspacePath(string? workspacePath)
         => pathService.GetFullPath(string.IsNullOrWhiteSpace(workspacePath) ? pathService.GetCurrentDirectory() : workspacePath);
 
-    private async Task<T> ExecuteWithSessionLockAsync<T>(
-        string workspacePath,
-        string sessionId,
-        Func<CancellationToken, Task<T>> operation,
-        CancellationToken cancellationToken)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(workspacePath);
-        ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
-        ArgumentNullException.ThrowIfNull(operation);
-
-        var sessionMutex = GetSessionMutex(workspacePath, sessionId);
-        await sessionMutex.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            var turnLockPath = storagePathResolver.GetSessionTurnLockPath(workspacePath, sessionId);
-            await using var crossProcessTurnLock = await fileSystem
-                .AcquireExclusiveFileLockAsync(turnLockPath, cancellationToken)
-                .ConfigureAwait(false);
-            return await operation(cancellationToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            sessionMutex.Release();
-        }
-    }
-
-    private static string CreateIdentifier(string prefix)
-        => $"{prefix}-{Guid.NewGuid():N}";
-
-    private static int GetLastTurnSequence(ConversationSession session)
-        => session.Metadata is not null
-           && session.Metadata.TryGetValue(LastTurnSequenceKey, out var sequenceText)
-           && int.TryParse(sequenceText, CultureInfo.InvariantCulture, out var sequence)
-            ? sequence
-            : 0;
-
-    private static Dictionary<string, string> CloneMetadata(Dictionary<string, string>? metadata)
-        => metadata is null
-            ? []
-            : new Dictionary<string, string>(metadata, StringComparer.Ordinal);
-
-    private static Dictionary<string, string> MergeMetadata(
-        Dictionary<string, string>? metadata,
-        PermissionMode permissionMode,
-        OutputFormat outputFormat,
-        PrimaryMode primaryMode,
-        ApprovalSettings? approvalSettings)
-    {
-        var merged = CloneMetadata(metadata);
-        merged["permissionMode"] = permissionMode.ToString();
-        merged["outputFormat"] = outputFormat.ToString();
-        merged[SharpClawWorkflowMetadataKeys.PrimaryMode] = primaryMode.ToString();
-        if (approvalSettings is not null && approvalSettings.AutoApproveScopes.Count > 0)
-        {
-            merged[SharpClawWorkflowMetadataKeys.ApprovalAutoApproveScopesJson] = JsonSerializer.Serialize(
-                approvalSettings.AutoApproveScopes.ToList(),
-                ProtocolJsonContext.Default.ListApprovalScope);
-        }
-        else
-        {
-            merged.Remove(SharpClawWorkflowMetadataKeys.ApprovalAutoApproveScopesJson);
-        }
-
-        if (approvalSettings?.AutoApproveBudget is { } budget)
-        {
-            merged[SharpClawWorkflowMetadataKeys.ApprovalAutoApproveBudget] = budget.ToString(CultureInfo.InvariantCulture);
-        }
-        else
-        {
-            merged.Remove(SharpClawWorkflowMetadataKeys.ApprovalAutoApproveBudget);
-        }
-
-        return merged;
-    }
-
     /// <summary>
     /// Workspace markdown cannot raise permission above the caller's mode; lower modes win.
     /// </summary>
@@ -1664,7 +1259,8 @@ public sealed class ConversationRuntime(
     }
 
     /// <summary>
-    /// Workspace markdown cannot disable plan mode: if either side is <see cref="PrimaryMode.Plan"/>, plan wins.
+    /// Workspace markdown cannot disable read-only modes: if either side is <see cref="PrimaryMode.Plan"/> or
+    /// <see cref="PrimaryMode.Research"/>, that read-only mode wins (Plan first).
     /// </summary>
     private static PrimaryMode ClampPrimaryModeForCustomCommand(PrimaryMode context, PrimaryMode? commandOverride)
     {
@@ -1672,6 +1268,11 @@ public sealed class ConversationRuntime(
         if (context == PrimaryMode.Plan || effective == PrimaryMode.Plan)
         {
             return PrimaryMode.Plan;
+        }
+
+        if (context == PrimaryMode.Research || effective == PrimaryMode.Research)
+        {
+            return PrimaryMode.Research;
         }
 
         if (context == PrimaryMode.Spec || effective == PrimaryMode.Spec)

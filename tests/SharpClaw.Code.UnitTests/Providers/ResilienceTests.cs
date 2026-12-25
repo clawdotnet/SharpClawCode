@@ -172,6 +172,43 @@ public sealed class ResilienceTests
         mock.CallCount.Should().Be(2, "probe attempt must reach the inner provider");
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Cancelled_or_abandoned_probe_lets_the_next_request_probe(bool cancel)
+    {
+        var mock = new CountingMockProvider();
+        mock.Behaviors.Enqueue(() => throw new HttpRequestException("initial failure"));
+        mock.Behaviors.Enqueue(() => Task.FromResult(new ProviderStreamHandle(FakeRequest, cancel ? NeverCompletes() : SingleEvent())));
+        mock.Behaviors.Enqueue(() => Task.FromResult(new ProviderStreamHandle(FakeRequest, SingleEvent())));
+        var decorator = BuildDecorator(mock, new ProviderResilienceOptions
+        {
+            MaxRetries = 0,
+            RequestTimeout = TimeSpan.FromMinutes(5),
+            CircuitBreakerFailureThreshold = 1,
+            CircuitBreakerBreakDuration = TimeSpan.Zero,
+        });
+        await FluentActions.Awaiting(async () => await DrainAsync((await decorator.StartStreamAsync(FakeRequest, CancellationToken.None)).Events))
+            .Should().ThrowAsync<ProviderExecutionException>();
+
+        using var caller = new CancellationTokenSource();
+        var probe = await decorator.StartStreamAsync(FakeRequest, caller.Token);
+        await FluentActions.Awaiting(() => decorator.StartStreamAsync(FakeRequest, CancellationToken.None))
+            .Should().ThrowAsync<ProviderExecutionException>("only one probe may run at a time");
+        if (cancel)
+        {
+            caller.CancelAfter(TimeSpan.FromMilliseconds(50));
+            await FluentActions.Awaiting(() => DrainAsync(probe.Events)).Should().ThrowAsync<OperationCanceledException>();
+        }
+        else
+        {
+            await foreach (var _ in probe.Events) break;
+        }
+
+        var next = await decorator.StartStreamAsync(FakeRequest, CancellationToken.None);
+        (await CollectAsync(next.Events)).Should().ContainSingle(item => item.Kind == "completed");
+    }
+
     [Fact]
     public async Task Retries_when_stream_fails_before_first_event()
     {
@@ -267,6 +304,128 @@ public sealed class ResilienceTests
         var exception = await act.Should().ThrowAsync<ProviderExecutionException>();
         exception.Which.Message.Should().Contain("after 2 attempt(s)");
         mock.CallCount.Should().Be(2);
+    }
+
+    [Fact]
+    public async Task Failed_events_open_the_circuit_instead_of_resetting_it()
+    {
+        async IAsyncEnumerable<ProviderEvent> Failure()
+        {
+            await Task.Yield();
+            yield return CreateEvent("failed") with { IsTerminal = true, Content = "HTTP 429 TooManyRequests" };
+        }
+        var mock = new CountingMockProvider();
+        mock.Behaviors.Enqueue(() => Task.FromResult(new ProviderStreamHandle(FakeRequest, Failure())));
+        var decorator = BuildDecorator(mock, new ProviderResilienceOptions
+        {
+            MaxRetries = 0, CircuitBreakerFailureThreshold = 1,
+            CircuitBreakerBreakDuration = TimeSpan.FromMinutes(1), RequestTimeout = TimeSpan.FromSeconds(5),
+        });
+        var handle = await decorator.StartStreamAsync(FakeRequest, CancellationToken.None);
+        (await CollectAsync(handle.Events)).Should().ContainSingle().Which.Kind.Should().Be("failed", "callers classify the original failed event");
+        await FluentActions.Awaiting(() => decorator.StartStreamAsync(FakeRequest, CancellationToken.None)).Should().ThrowAsync<ProviderExecutionException>().WithMessage("*Circuit breaker*");
+        mock.CallCount.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task Retries_transient_failed_event_before_any_output()
+    {
+        // SDK adapters surface HTTP errors as a terminal failed event instead of throwing.
+        var mock = new CountingMockProvider();
+        mock.Behaviors.Enqueue(() => Task.FromResult(new ProviderStreamHandle(FakeRequest, FailedEventStream("HTTP 503 ServiceUnavailable: overloaded"))));
+        mock.Behaviors.Enqueue(() => Task.FromResult(new ProviderStreamHandle(FakeRequest, SingleEvent())));
+        var decorator = BuildDecorator(mock);
+
+        var stream = await decorator.StartStreamAsync(FakeRequest, CancellationToken.None);
+        var events = await CollectAsync(stream.Events);
+
+        mock.CallCount.Should().Be(2);
+        events.Should().ContainSingle().Which.Kind.Should().Be("completed");
+    }
+
+    [Fact]
+    public async Task Does_not_retry_non_transient_failed_event_and_surfaces_it()
+    {
+        var mock = new CountingMockProvider();
+        mock.Behaviors.Enqueue(() => Task.FromResult(new ProviderStreamHandle(FakeRequest, FailedEventStream("HTTP 400 BadRequest: invalid request"))));
+        var decorator = BuildDecorator(mock);
+
+        var stream = await decorator.StartStreamAsync(FakeRequest, CancellationToken.None);
+        var events = await CollectAsync(stream.Events);
+
+        mock.CallCount.Should().Be(1);
+        events.Should().ContainSingle().Which.Kind.Should().Be("failed");
+    }
+
+    [Fact]
+    public async Task Failed_events_count_toward_the_circuit_breaker()
+    {
+        var mock = new CountingMockProvider();
+        for (var i = 0; i < 3; i++)
+        {
+            mock.Behaviors.Enqueue(() => Task.FromResult(new ProviderStreamHandle(FakeRequest, FailedEventStream("HTTP 400 BadRequest: invalid"))));
+        }
+
+        var decorator = BuildDecorator(mock, new ProviderResilienceOptions
+        {
+            MaxRetries = 0,
+            InitialRetryDelay = TimeSpan.Zero,
+            MaxRetryDelay = TimeSpan.Zero,
+            RequestTimeout = TimeSpan.FromSeconds(30),
+            CircuitBreakerFailureThreshold = 2,
+            CircuitBreakerBreakDuration = TimeSpan.FromMinutes(5),
+        });
+
+        for (var i = 0; i < 2; i++)
+        {
+            var stream = await decorator.StartStreamAsync(FakeRequest, CancellationToken.None);
+            await DrainAsync(stream.Events);
+        }
+
+        var open = async () => await decorator.StartStreamAsync(FakeRequest, CancellationToken.None);
+        await open.Should().ThrowAsync<ProviderExecutionException>().WithMessage("*Circuit breaker is open*");
+    }
+
+    [Theory]
+    [InlineData("1e100")]
+    [InlineData("NaN")]
+    [InlineData("Infinity")]
+    [InlineData("-5")]
+    public void Out_of_range_retry_after_hints_are_ignored(string hint)
+    {
+        var exception = new HttpRequestException("rate limited", null, System.Net.HttpStatusCode.TooManyRequests);
+        exception.Data["Retry-After"] = hint;
+
+        ProviderStreamFailureClassifier.TryGetRetryAfter(exception).Should().BeNull();
+        ProviderStreamFailureClassifier.Describe(exception).Should().StartWith("HTTP 429");
+    }
+
+    [Fact]
+    public void Retry_after_hints_beyond_one_day_are_ignored_on_every_path()
+    {
+        var exception = new HttpRequestException("rate limited", null, System.Net.HttpStatusCode.TooManyRequests);
+        exception.Data["Retry-After"] = TimeSpan.FromDays(3);
+        ProviderStreamFailureClassifier.TryGetRetryAfter(exception).Should().BeNull();
+
+        var failedEvent = new ProviderEvent("e", FakeRequest.Id, "failed", DateTimeOffset.UtcNow,
+            "HTTP 429 TooManyRequests (retry-after 999999s): slow down", true, null);
+        ProviderStreamFailureClassifier.TryGetRetryAfter(failedEvent).Should().BeNull();
+
+        var usable = failedEvent with { Content = "HTTP 429 TooManyRequests (retry-after 5s): slow down" };
+        ProviderStreamFailureClassifier.TryGetRetryAfter(usable).Should().Be(TimeSpan.FromSeconds(5));
+    }
+
+    private static async IAsyncEnumerable<ProviderEvent> FailedEventStream(string message)
+    {
+        await Task.Yield();
+        yield return new ProviderEvent(
+            Id: Guid.NewGuid().ToString("N"),
+            RequestId: FakeRequest.Id,
+            Kind: "failed",
+            CreatedAtUtc: DateTimeOffset.UtcNow,
+            Content: message,
+            IsTerminal: true,
+            Usage: null);
     }
 
     private static async Task DrainAsync(IAsyncEnumerable<ProviderEvent> events)

@@ -94,6 +94,14 @@ internal static class ProviderStreamEventFactory
             ToolInputJson: toolInputJson);
 
     /// <summary>
+    /// Text shown to the user when a response ends early for a reason that a retry cannot fix.
+    /// </summary>
+    public static string DescribeEarlyStop(string reason, int discardedToolCalls)
+        => discardedToolCalls == 0
+            ? $"\n\n[Response is incomplete: {reason}.]"
+            : $"\n\n[Response is incomplete: {reason}. {discardedToolCalls} pending tool call(s) were not run.]";
+
+    /// <summary>
     /// Extracts usage from a streamed update's message contents, if present.
     /// </summary>
     public static UsageSnapshot? TryUsageFromUpdate(ChatResponseUpdate update)

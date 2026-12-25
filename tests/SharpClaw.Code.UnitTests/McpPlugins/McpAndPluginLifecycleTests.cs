@@ -218,7 +218,7 @@ public sealed class McpAndPluginLifecycleTests
     /// Ensures conflicting tool names across enabled plugins are rejected at descriptor list time.
     /// </summary>
     [Fact]
-    public async Task Plugin_manager_should_reject_duplicate_tool_names_across_enabled_plugins()
+    public async Task Plugin_manager_should_quarantine_duplicate_tool_names_across_enabled_plugins()
     {
         var workspacePath = CreateTemporaryWorkspace();
         var manager = CreatePluginManager();
@@ -242,10 +242,8 @@ public sealed class McpAndPluginLifecycleTests
         await manager.EnableAsync(workspacePath, "p.one", CancellationToken.None);
         await manager.EnableAsync(workspacePath, "p.two", CancellationToken.None);
 
-        var act = async () => await manager.ListToolDescriptorsAsync(workspacePath, CancellationToken.None);
-
-        await act.Should().ThrowAsync<InvalidOperationException>()
-            .Where(exception => exception.Message.Contains("shared_tool", StringComparison.Ordinal));
+        var tools = await manager.ListToolDescriptorsAsync(workspacePath, CancellationToken.None);
+        tools.Should().NotContain(tool => tool.Name == "shared_tool");
     }
 
     private static string CreateTemporaryWorkspace()
@@ -253,6 +251,140 @@ public sealed class McpAndPluginLifecycleTests
         var workspacePath = Path.Combine(Path.GetTempPath(), "sharpclaw-mcp-plugin-tests", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(workspacePath);
         return workspacePath;
+    }
+
+    /// <summary>
+    /// A session whose status cannot be saved and whose stop fails stays recorded, and the next start stops it first.
+    /// </summary>
+    [Fact]
+    public async Task Mcp_host_should_keep_an_unstoppable_session_reachable_and_stop_it_before_restarting()
+    {
+        var workspacePath = CreateTemporaryWorkspace();
+        var inner = new FileBackedMcpRegistry(new LocalFileSystem(), new PathService(), new FixedClock());
+        var registry = new FailingReadyStatusRegistry(inner);
+        var supervisor = new TrackingSupervisor { FailNextStop = true };
+        var host = new ProcessMcpServerHost(registry, supervisor, new FixedClock());
+        await inner.RegisterAsync(
+            workspacePath,
+            new McpServerDefinition("leaky", "Leaky", "stdio", "leaky-mcp", true, null, []),
+            CancellationToken.None);
+
+        var firstStart = async () => await host.StartAsync(workspacePath, "leaky", CancellationToken.None);
+        await firstStart.Should().ThrowAsync<IOException>();
+
+        var recorded = (await inner.GetAsync(workspacePath, "leaky", CancellationToken.None))!.Status;
+        recorded.State.Should().Be(McpLifecycleState.Faulted);
+        recorded.SessionHandle.Should().Be(77, "the still-running session must stay reachable");
+
+        registry.FailReady = false;
+        var restarted = await host.StartAsync(workspacePath, "leaky", CancellationToken.None);
+
+        restarted.State.Should().Be(McpLifecycleState.Ready);
+        supervisor.StoppedHandles.Should().Contain(77, "the leftover session is stopped before a new one starts");
+    }
+
+    /// <summary>
+    /// If the leftover session still cannot be stopped, a new start is refused and the recorded handle is kept.
+    /// </summary>
+    [Fact]
+    public async Task Mcp_host_should_refuse_to_start_while_a_leftover_session_cannot_be_stopped()
+    {
+        var workspacePath = CreateTemporaryWorkspace();
+        var inner = new FileBackedMcpRegistry(new LocalFileSystem(), new PathService(), new FixedClock());
+        var registry = new FailingReadyStatusRegistry(inner);
+        var supervisor = new TrackingSupervisor { FailStops = 2 };
+        var host = new ProcessMcpServerHost(registry, supervisor, new FixedClock());
+        await inner.RegisterAsync(workspacePath, new McpServerDefinition("stuck", "Stuck", "stdio", "stuck-mcp", true, null, []), CancellationToken.None);
+
+        await FluentActions.Awaiting(() => host.StartAsync(workspacePath, "stuck", CancellationToken.None)).Should().ThrowAsync<IOException>();
+        registry.FailReady = false;
+        await FluentActions.Awaiting(() => host.StartAsync(workspacePath, "stuck", CancellationToken.None)).Should().ThrowAsync<InvalidOperationException>();
+
+        (await inner.GetAsync(workspacePath, "stuck", CancellationToken.None))!.Status.SessionHandle.Should().Be(77);
+        supervisor.StartCount.Should().Be(1, "no second session may be started while the first is still running");
+    }
+
+    /// <summary>
+    /// When neither the status nor the recovery record can be written, the session stays reachable in memory.
+    /// </summary>
+    [Fact]
+    public async Task Mcp_host_should_keep_an_unrecordable_session_reachable_in_memory()
+    {
+        var workspacePath = CreateTemporaryWorkspace();
+        var inner = new FileBackedMcpRegistry(new LocalFileSystem(), new PathService(), new FixedClock());
+        var registry = new FailingReadyStatusRegistry(inner) { FailFaulted = true };
+        var supervisor = new TrackingSupervisor { FailStops = 1 };
+        var host = new ProcessMcpServerHost(registry, supervisor, new FixedClock());
+        await inner.RegisterAsync(workspacePath, new McpServerDefinition("ghost", "Ghost", "stdio", "ghost-mcp", true, null, []), CancellationToken.None);
+
+        await FluentActions.Awaiting(() => host.StartAsync(workspacePath, "ghost", CancellationToken.None)).Should().ThrowAsync<IOException>();
+        (await inner.GetAsync(workspacePath, "ghost", CancellationToken.None))!.Status.SessionHandle.Should().BeNull("nothing could be recorded");
+
+        registry.FailReady = false;
+        registry.FailFaulted = false;
+        var restarted = await host.StartAsync(workspacePath, "ghost", CancellationToken.None);
+
+        restarted.State.Should().Be(McpLifecycleState.Ready);
+        supervisor.StoppedHandles.Should().Contain(77, "the in-memory orphan is stopped before the new start");
+    }
+
+    private sealed class FailingReadyStatusRegistry(IMcpRegistry inner) : IMcpRegistry
+    {
+        public bool FailReady { get; set; } = true;
+
+        public bool FailFaulted { get; set; }
+
+        public Task<RegisteredMcpServer> RegisterAsync(string workspaceRoot, McpServerDefinition definition, CancellationToken cancellationToken)
+            => inner.RegisterAsync(workspaceRoot, definition, cancellationToken);
+
+        public Task<IReadOnlyList<RegisteredMcpServer>> ListAsync(string workspaceRoot, CancellationToken cancellationToken)
+            => inner.ListAsync(workspaceRoot, cancellationToken);
+
+        public Task<RegisteredMcpServer?> GetAsync(string workspaceRoot, string serverId, CancellationToken cancellationToken)
+            => inner.GetAsync(workspaceRoot, serverId, cancellationToken);
+
+        public Task UpdateStatusAsync(string workspaceRoot, McpServerStatus status, CancellationToken cancellationToken)
+            => (FailReady && status.State == McpLifecycleState.Ready) || (FailFaulted && status.State == McpLifecycleState.Faulted)
+                ? throw new IOException("registry unavailable")
+                : inner.UpdateStatusAsync(workspaceRoot, status, cancellationToken);
+    }
+
+    private sealed class TrackingSupervisor : IMcpProcessSupervisor
+    {
+        private readonly HashSet<long> live = [];
+
+        public bool FailNextStop { get => FailStops > 0; set => FailStops = value ? 1 : 0; }
+
+        public int FailStops { get; set; }
+
+        public int StartCount { get; private set; }
+
+        public List<long> StoppedHandles { get; } = [];
+
+        public Task<McpProcessStartResult> StartAsync(McpServerDefinition definition, string workingDirectory, CancellationToken cancellationToken)
+        {
+            StartCount++;
+            var handle = StartCount == 1 ? 77 : 78;
+            live.Add(handle);
+            return Task.FromResult(new McpProcessStartResult(true, 4242, true, null, SessionHandle: handle));
+        }
+
+        public Task StopAsync(McpProcessStopRequest request, CancellationToken cancellationToken)
+        {
+            if (FailStops > 0)
+            {
+                FailStops--;
+                throw new IOException("stop failed");
+            }
+
+            live.Remove(request.SessionHandle);
+            StoppedHandles.Add(request.SessionHandle);
+            return Task.CompletedTask;
+        }
+
+        public bool IsSessionActive(long sessionHandle) => live.Contains(sessionHandle);
+
+        public bool IsSessionActive(long sessionHandle, string serverId) => live.Contains(sessionHandle);
     }
 
     private sealed class FixedClock : ISystemClock
