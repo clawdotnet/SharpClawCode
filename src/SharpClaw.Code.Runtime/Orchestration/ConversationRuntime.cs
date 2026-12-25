@@ -936,7 +936,7 @@ public sealed class ConversationRuntime(
             foreach (var invocation in invocations)
             {
                 await AppendProviderEventsAsync(workspacePath, sessionId, turnId,
-                    new TurnRunResult(string.Empty, new UsageSnapshot(0, 0, 0, 0, null), string.Empty, invocation.Request, invocation.Events),
+                    new TurnRunResult(string.Empty, new UsageSnapshot(0, 0, 0, 0, null), string.Empty, invocation.Request, CloseFailedAttempt(invocation)),
                     collectedEvents, deadline.Token).ConfigureAwait(false);
             }
         }
@@ -944,6 +944,17 @@ public sealed class ConversationRuntime(
         {
             logger.LogWarning(error, "Could not log the provider events of failed turn {TurnId} in session {SessionId}.", turnId, sessionId);
         }
+    }
+
+    /// <summary>
+    /// Returns an attempt's events, ending with a terminal "failed" event when the provider stopped without one, so
+    /// every logged provider start has a completion (usage metering pairs them).
+    /// </summary>
+    private IReadOnlyList<ProviderEvent> CloseFailedAttempt(ProviderInvocationRecord invocation)
+    {
+        var events = invocation.Events ?? [];
+        if (events.Any(providerEvent => providerEvent.IsTerminal)) return events;
+        return [.. events, new ProviderEvent(CreateIdentifier("provider-event"), invocation.Request.Id, "failed", systemClock.UtcNow, null, IsTerminal: true, Usage: null)];
     }
 
     private async Task AppendProviderEventsAsync(

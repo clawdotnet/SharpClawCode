@@ -129,6 +129,11 @@ public sealed class ProviderRuntimeEventFlowTests
         var latestSession = await sessionStore.GetLatestAsync(workspacePath, CancellationToken.None);
         latestSession.Should().NotBeNull();
         latestSession!.State.Should().Be(SessionLifecycleState.Failed);
+
+        // The stream threw without a terminal event; the logged start still gets a "failed" completion.
+        var events = await serviceProvider.GetRequiredService<IEventStore>().ReadAllAsync(workspacePath, latestSession.Id, CancellationToken.None);
+        events.Should().ContainSingle(runtimeEvent => runtimeEvent is ProviderStartedEvent);
+        events.OfType<ProviderCompletedEvent>().Should().ContainSingle(completed => completed.Kind == "failed");
     }
 
     /// <summary>
