@@ -35,18 +35,19 @@ public sealed class WorkspaceIndexService(
     public async Task<WorkspaceIndexRefreshResult> RefreshAsync(string workspaceRoot, CancellationToken cancellationToken)
     {
         var normalizedRoot = pathService.GetFullPath(workspaceRoot);
-        var files = EnumerateCandidateFiles(normalizedRoot).ToArray();
+        var canonicalRoot = pathService.GetCanonicalFullPath(normalizedRoot);
+        var indexedFileCount = 0;
         var chunks = new List<IndexedWorkspaceChunk>();
         var symbols = new List<IndexedWorkspaceSymbol>();
         var edges = new List<IndexedWorkspaceProjectEdge>();
         var skipped = new List<string>();
 
-        foreach (var filePath in files)
+        foreach (var filePath in EnumerateCandidateFiles(canonicalRoot, cancellationToken))
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (!IsTextCandidate(filePath))
             {
-                skipped.Add(Relativize(normalizedRoot, filePath));
+                skipped.Add(Relativize(canonicalRoot, filePath));
                 continue;
             }
 
@@ -56,7 +57,8 @@ public sealed class WorkspaceIndexService(
                 continue;
             }
 
-            var relativePath = Relativize(normalizedRoot, filePath);
+            indexedFileCount++;
+            var relativePath = Relativize(canonicalRoot, filePath);
             var language = DetectLanguage(filePath);
             chunks.AddRange(CreateChunks(relativePath, content, language));
 
@@ -80,7 +82,7 @@ public sealed class WorkspaceIndexService(
         return new WorkspaceIndexRefreshResult(
             WorkspaceRoot: normalizedRoot,
             RefreshedAtUtc: refreshedAt,
-            IndexedFileCount: files.Length - skipped.Count,
+            IndexedFileCount: indexedFileCount,
             ChunkCount: chunks.Count,
             SymbolCount: symbols.Count,
             ProjectEdgeCount: edges.Count,
@@ -91,14 +93,16 @@ public sealed class WorkspaceIndexService(
     public Task<WorkspaceIndexStatus> GetStatusAsync(string workspaceRoot, CancellationToken cancellationToken)
         => knowledgeStore.GetWorkspaceIndexStatusAsync(workspaceRoot, cancellationToken);
 
-    private IEnumerable<string> EnumerateCandidateFiles(string root)
+    private IEnumerable<string> EnumerateCandidateFiles(string root, CancellationToken cancellationToken)
     {
         var pending = new Stack<string>();
         pending.Push(root);
 
         while (pending.Count > 0)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var current = pending.Pop();
+            if (!IsDirectPath(current)) continue;
             foreach (var directory in fileSystem.EnumerateDirectories(current))
             {
                 var name = Path.GetFileName(directory);
@@ -112,8 +116,22 @@ public sealed class WorkspaceIndexService(
 
             foreach (var file in fileSystem.EnumerateFiles(current, "*"))
             {
-                yield return file;
+                if (IsDirectPath(file)) yield return file;
             }
+        }
+    }
+
+    private bool IsDirectPath(string path)
+    {
+        try
+        {
+            return (File.GetAttributes(path) & FileAttributes.ReparsePoint) == 0 &&
+                string.Equals(path, pathService.GetCanonicalFullPath(path),
+                    OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+        }
+        catch (IOException ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return false; // The entry was removed during enumeration.
         }
     }
 

@@ -11,7 +11,7 @@ namespace SharpClaw.Code.Sessions.Storage;
 /// </summary>
 public sealed class FileScheduledPromptStore(
     IFileSystem fileSystem,
-    IRuntimeStoragePathResolver storagePathResolver) : IScheduledPromptStore
+    IRuntimeStoragePathResolver storagePathResolver) : IAtomicScheduledPromptStore
 {
     /// <inheritdoc />
     public async Task<IReadOnlyList<ScheduledPromptDefinition>> ListAsync(string workspacePath, CancellationToken cancellationToken)
@@ -30,24 +30,24 @@ public sealed class FileScheduledPromptStore(
             .FirstOrDefault(item => string.Equals(item.Id, scheduleId, StringComparison.Ordinal));
 
     /// <inheritdoc />
-    public async Task SaveAsync(string workspacePath, ScheduledPromptDefinition definition, CancellationToken cancellationToken)
+    public Task SaveAsync(string workspacePath, ScheduledPromptDefinition definition, CancellationToken cancellationToken)
+        => UpdateAsync(workspacePath, definition.Id, _ => definition, cancellationToken);
+
+    /// <inheritdoc />
+    public async Task<ScheduledPromptDefinition?> UpdateAsync(string workspacePath, string scheduleId,
+        Func<ScheduledPromptDefinition?, ScheduledPromptDefinition?> update, CancellationToken cancellationToken)
     {
         var path = storagePathResolver.GetScheduledPromptsPath(workspacePath);
-        var lockPath = storagePathResolver.GetScheduledPromptsLockPath(workspacePath);
-        await using var gate = await fileSystem.AcquireExclusiveFileLockAsync(lockPath, cancellationToken).ConfigureAwait(false);
-
+        await using var gate = await fileSystem.AcquireExclusiveFileLockAsync(
+            storagePathResolver.GetScheduledPromptsLockPath(workspacePath), cancellationToken).ConfigureAwait(false);
         var items = (await LoadAsync(path, cancellationToken).ConfigureAwait(false)).ToList();
-        var index = items.FindIndex(item => string.Equals(item.Id, definition.Id, StringComparison.Ordinal));
-        if (index >= 0)
-        {
-            items[index] = definition;
-        }
-        else
-        {
-            items.Add(definition);
-        }
-
+        var index = items.FindIndex(item => item.Id == scheduleId);
+        var updated = update(index < 0 ? null : items[index]);
+        if (updated is null) return null;
+        if (index < 0) items.Add(updated);
+        else items[index] = updated;
         await SaveAsync(path, items, cancellationToken).ConfigureAwait(false);
+        return updated;
     }
 
     /// <inheritdoc />

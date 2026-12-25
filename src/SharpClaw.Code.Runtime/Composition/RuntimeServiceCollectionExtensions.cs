@@ -148,6 +148,7 @@ public static class RuntimeServiceCollectionExtensions
         services.AddSingleton<MutationWorkspaceApplier>();
         services.AddSingleton<CheckpointMutationCoordinator>();
         services.AddSingleton<ISessionCoordinator, SessionCoordinator>();
+        services.AddSingleton<SessionBundleInstaller>();
         services.AddSingleton<IPortableSessionBundleService, PortableSessionBundleService>();
         services.AddSingleton<ICustomCommandMarkdownParser, CustomCommandMarkdownParser>();
         services.AddSingleton<ICustomCommandDiscoveryService, CustomCommandDiscoveryService>();

@@ -91,8 +91,12 @@ public sealed class ConversationRuntime(
     }
 
     /// <inheritdoc />
-    public Task<ConversationSession?> GetSessionAsync(string workspacePath, string sessionId, CancellationToken cancellationToken)
-        => sessionStore.GetByIdAsync(NormalizeWorkspacePath(workspacePath), sessionId, cancellationToken);
+    public async Task<ConversationSession?> GetSessionAsync(string workspacePath, string sessionId, CancellationToken cancellationToken)
+    {
+        var workspace = NormalizeWorkspacePath(workspacePath);
+        await sessionTurnLock.RecoverIfPendingAsync(workspace, sessionId, cancellationToken).ConfigureAwait(false);
+        return await sessionStore.GetByIdAsync(workspace, sessionId, cancellationToken).ConfigureAwait(false);
+    }
 
     /// <inheritdoc />
     public Task<ConversationSession?> GetLatestSessionAsync(string workspacePath, CancellationToken cancellationToken)
@@ -102,6 +106,7 @@ public sealed class ConversationRuntime(
     public async Task<TurnExecutionResult> RunPromptAsync(RunPromptRequest request, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(request.Prompt);
+        request = request with { HostContext = request.HostContext ?? hostContextAccessor.Current };
         using var hostScope = hostContextAccessor.BeginScope(request.HostContext);
 
         var workspacePath = NormalizeWorkspacePath(request.WorkingDirectory);
@@ -291,7 +296,7 @@ public sealed class ConversationRuntime(
                 Usage = turnRunResult.Usage,
                 Verification = turnRunResult.Verification,
             };
-            ConversationHistoryCache.StoreCompletedTurn(workspacePath, session.Id, completedTurn);
+            ConversationHistoryCache.StoreCompletedTurn(ConversationHistoryCache.Partition(workspacePath, hostContextAccessor.Current, session.Metadata), session.Id, completedTurn);
 
             await AppendRuntimeEventsAsync(
                 workspacePath,
@@ -734,7 +739,7 @@ public sealed class ConversationRuntime(
     {
         if (!string.IsNullOrWhiteSpace(sessionId))
         {
-            var resolvedSession = await sessionStore.GetByIdAsync(workspacePath, sessionId, cancellationToken).ConfigureAwait(false);
+            var resolvedSession = await GetSessionAsync(workspacePath, sessionId, cancellationToken).ConfigureAwait(false);
             if (resolvedSession is null)
             {
                 throw new InvalidOperationException($"Session '{sessionId}' was not found in workspace '{workspacePath}'.");
@@ -748,7 +753,7 @@ public sealed class ConversationRuntime(
             .ConfigureAwait(false);
         if (!string.IsNullOrWhiteSpace(attachedId))
         {
-            var attached = await sessionStore.GetByIdAsync(workspacePath, attachedId, cancellationToken).ConfigureAwait(false);
+            var attached = await GetSessionAsync(workspacePath, attachedId, cancellationToken).ConfigureAwait(false);
             if (attached is not null)
             {
                 return attached;

@@ -1,3 +1,5 @@
+using SharpClaw.Code.Infrastructure.Abstractions;
+using SharpClaw.Code.IntegrationTests.Fixtures;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
@@ -55,6 +57,7 @@ public sealed class ApprovalAuthIntegrationTests
 
         var services = new ServiceCollection();
         services.AddSharpClawRuntime();
+        services.AddSingleton<IUserProfilePaths>(new TemporaryUserProfile(CreateTemporaryWorkspace()));
         // This embedded host explicitly supplies its OIDC configuration; workspace files cannot do so.
         services.AddSingleton<ISharpClawConfigService>(new HostConfig(workspaceRoot));
         services.AddDeterministicMockModelProvider();
