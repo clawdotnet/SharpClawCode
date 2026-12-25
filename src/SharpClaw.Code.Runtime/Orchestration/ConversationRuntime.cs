@@ -460,8 +460,10 @@ public sealed class ConversationRuntime(
         }
         catch (ProviderExecutionException exception)
         {
+            // Save recovery state for the turn's edits first, so diagnostics can never delay or prevent it.
             string? preservedCheckpointId = null;
             if (!mutationsPersisted) (session, preservedCheckpointId) = await PreserveInterruptedMutationsAsync(workspacePath, session, turnId, completedMutations ?? capturedMutations?.ToSnapshot() ?? [], mutationCheckpointId).ConfigureAwait(false);
+            await AppendProviderFailureEventsAsync(workspacePath, session.Id, turnId, exception, runtimeEvents).ConfigureAwait(false);
             session = await PersistTurnFailureAsync(
                 workspacePath,
                 session,
@@ -915,6 +917,44 @@ public sealed class ConversationRuntime(
         saved.Value = id;
         latest = latest with { LastCheckpointId = id };
         return await checkpointMutationCoordinator.ApplyRecordedMutationsAsync(workspacePath, latest, turnId, id, operations, cleanup.Token).ConfigureAwait(false);
+    }
+
+    /// <summary>How long a failed turn may spend logging its provider events before failure handling moves on.</summary>
+    internal static readonly TimeSpan FailedTurnEventLogTimeout = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// Logs the provider requests and streamed events of a failed turn, so the session log shows what the provider
+    /// sent before it failed. Best effort and bounded by <see cref="FailedTurnEventLogTimeout"/>: the session lock is
+    /// still held, so a slow sink or hook must not delay saving the failure, and a logging error must not replace it.
+    /// </summary>
+    private async Task AppendProviderFailureEventsAsync(string workspacePath, string sessionId, string turnId, ProviderExecutionException exception, List<RuntimeEvent> collectedEvents)
+    {
+        if (exception.Invocations is not { Count: > 0 } invocations) return;
+        using var deadline = new CancellationTokenSource(FailedTurnEventLogTimeout);
+        try
+        {
+            foreach (var invocation in invocations)
+            {
+                await AppendProviderEventsAsync(workspacePath, sessionId, turnId,
+                    new TurnRunResult(string.Empty, new UsageSnapshot(0, 0, 0, 0, null), string.Empty, invocation.Request, CloseFailedAttempt(invocation)),
+                    collectedEvents, deadline.Token).ConfigureAwait(false);
+            }
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            logger.LogWarning(error, "Could not log the provider events of failed turn {TurnId} in session {SessionId}.", turnId, sessionId);
+        }
+    }
+
+    /// <summary>
+    /// Returns an attempt's events, ending with a terminal "failed" event when the provider stopped without one, so
+    /// every logged provider start has a completion (usage metering pairs them).
+    /// </summary>
+    private IReadOnlyList<ProviderEvent> CloseFailedAttempt(ProviderInvocationRecord invocation)
+    {
+        var events = invocation.Events ?? [];
+        if (events.Any(providerEvent => providerEvent.IsTerminal)) return events;
+        return [.. events, new ProviderEvent(CreateIdentifier("provider-event"), invocation.Request.Id, "failed", systemClock.UtcNow, null, IsTerminal: true, Usage: null)];
     }
 
     private async Task AppendProviderEventsAsync(

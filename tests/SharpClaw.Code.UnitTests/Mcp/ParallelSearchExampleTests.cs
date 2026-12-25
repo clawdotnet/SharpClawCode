@@ -96,6 +96,17 @@ public sealed class ParallelSearchExampleTests
                 return new HttpResponseMessage(HttpStatusCode.Accepted);
             }
 
+            if (method == "server/discover")
+            {
+                // Servers on earlier protocol revisions do not know this probe; the client must fall back to initialize.
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        JsonSerializer.Serialize(new { jsonrpc = "2.0", id, error = new { code = -32601, message = "Method not found" } }),
+                        Encoding.UTF8, "application/json")
+                };
+            }
+
             object result = method switch
             {
                 "initialize" => new

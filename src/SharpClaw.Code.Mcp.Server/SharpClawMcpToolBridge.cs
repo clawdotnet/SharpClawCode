@@ -1,4 +1,3 @@
-using System.Runtime.CompilerServices;
 using System.Text.Json;
 using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
@@ -29,7 +28,6 @@ public sealed class SharpClawMcpToolBridge(
     IPathService paths)
 {
     private static readonly string[] ReadTools = ["workspace_search", "symbol_search", "dotnet_solution_inspect", "csharp_symbol_resolve", "csharp_find_references", "csharp_type_hierarchy", "csharp_diagnostics", "verify_workspace"];
-    private readonly ConditionalWeakTable<McpServer, ClientState> clients = new();
 
     /// <summary>Validates the fixed workspace before opening the transport.</summary>
     public void Validate(SharpClawMcpServerOptions options)
@@ -54,13 +52,22 @@ public sealed class SharpClawMcpToolBridge(
         };
     }
 
+    /// <summary>
+    /// Creates the call handler for one client connection. All its calls share one durable session and run one at a time.
+    /// The SDK wraps the server anew for every request, so the connection cannot be recognized from the request itself.
+    /// </summary>
+    public McpRequestHandler<CallToolRequestParams, CallToolResult> CreateConnectionCallHandler(SharpClawMcpServerOptions options)
+    {
+        var state = new ClientState();
+        return (request, cancellationToken) => CallAsync(options, state, request, cancellationToken);
+    }
+
     /// <summary>Executes under noninteractive permissions; hidden tools remain denied on direct calls.</summary>
-    public async ValueTask<CallToolResult> CallAsync(SharpClawMcpServerOptions options, RequestContext<CallToolRequestParams> request, CancellationToken cancellationToken)
+    private async ValueTask<CallToolResult> CallAsync(SharpClawMcpServerOptions options, ClientState state, RequestContext<CallToolRequestParams> request, CancellationToken cancellationToken)
     {
         var toolName = request.Params?.Name;
         var allowed = Allowed(options);
         if (toolName is null || !allowed.Contains(toolName, StringComparer.Ordinal)) return Error("Tool is not exposed by this host.");
-        var state = clients.GetValue(request.Server, static _ => new ClientState());
         await state.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {

@@ -158,6 +158,44 @@ public sealed class TelemetryPublisherTests
         finally { File.Delete(path); }
     }
 
+    /// <summary>
+    /// Ensures a sink that ignores cancellation cannot hold publishing past the caller's token.
+    /// </summary>
+    [Fact]
+    public async Task RuntimeEventPublisher_should_stop_waiting_for_a_sink_that_ignores_cancellation()
+    {
+        var hangingSink = new TokenIgnoringSink();
+        var publisher = new RuntimeEventPublisher(
+            Options.Create(new TelemetryOptions { RuntimeEventRingBufferCapacity = 16 }),
+            new UsageTracker(),
+            sinks: [hangingSink]);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+
+        var publish = publisher.PublishAsync(
+            new UsageUpdatedEvent("e3", "s1", "t1", DateTimeOffset.UtcNow, new UsageSnapshot(1, 1, 0, 2, null)),
+            new RuntimeEventPublishOptions("/tmp/ws", "s1", PersistToSessionStore: false),
+            timeout.Token).AsTask();
+
+        try
+        {
+            await FluentActions.Awaiting(() => publish.WaitAsync(TimeSpan.FromSeconds(30)))
+                .Should().ThrowAsync<OperationCanceledException>();
+        }
+        finally
+        {
+            hangingSink.Release();
+        }
+    }
+
+    private sealed class TokenIgnoringSink : SharpClaw.Code.Telemetry.Abstractions.IRuntimeEventSink
+    {
+        private readonly TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public void Release() => release.TrySetResult();
+
+        public Task PublishAsync(RuntimeEventEnvelope envelope, CancellationToken cancellationToken) => release.Task;
+    }
+
     private sealed class RecordingPersistence : SharpClaw.Code.Telemetry.Abstractions.IRuntimeEventPersistence
     {
         public List<IReadOnlyList<RuntimeEvent>> Calls { get; } = [];
